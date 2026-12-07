@@ -75,15 +75,28 @@ def get_ai_chrome_profile_dir(home: Path | None = None, custom_dir: str = "") ->
 
 
 def probe_cdp_http(port: int | str, timeout_sec: float = 1.2) -> dict | None:
-    """绕过系统代理探测指定端口的 Chrome CDP /json/version；就绪返回 JSON 字典，否则 None。"""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/json/version", method="GET")
+    """绕过系统代理直连探测指定端口的 Chrome CDP /json/version（分离建连短超时与读超时）；就绪返回 JSON 字典，否则 None。"""
+    import http.client
+
+    conn = None
     try:
-        with opener.open(req, timeout=timeout_sec) as resp:
-            if resp.status == 200:
-                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        read_timeout = max(0.25, float(timeout_sec))
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=min(0.25, read_timeout))
+        conn.connect()
+        if conn.sock is not None:
+            conn.sock.settimeout(read_timeout)
+        conn.request("GET", "/json/version")
+        resp = conn.getresponse()
+        if resp.status == 200:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception:
         return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return None
 
 
@@ -672,6 +685,21 @@ def _resolve_desktop_dir(sys_name: str | None = None, home: Path | None = None) 
             return zh_desk
     desktop = home_dir / "Desktop"
     return desktop if desktop.exists() else home_dir
+
+
+def get_downloads_dir(home: Path | None = None, sys_name: str | None = None) -> Path:
+    """跨平台定位浏览器默认下载目录（兼容中文 Linux XDG_DOWNLOAD_DIR=~/下载）。"""
+    home_dir = home or Path.home()
+    sys_low = (sys_name or platform.system()).lower()
+    if sys_low == "linux":
+        xdg_dl = _read_linux_xdg_user_dir("XDG_DOWNLOAD_DIR", home_dir)
+        if xdg_dl is not None:
+            return xdg_dl
+        zh_dl = home_dir / "下载"
+        if zh_dl.is_dir():
+            return zh_dl
+    dl = home_dir / "Downloads"
+    return dl if dl.exists() else home_dir
 
 
 def create_ai_chrome_shortcut(
