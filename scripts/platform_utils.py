@@ -75,15 +75,28 @@ def get_ai_chrome_profile_dir(home: Path | None = None, custom_dir: str = "") ->
 
 
 def probe_cdp_http(port: int | str, timeout_sec: float = 1.2) -> dict | None:
-    """绕过系统代理探测指定端口的 Chrome CDP /json/version；就绪返回 JSON 字典，否则 None。"""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(f"http://127.0.0.1:{port}/json/version", method="GET")
+    """绕过系统代理直连探测指定端口的 Chrome CDP /json/version（分离建连短超时与读超时）；就绪返回 JSON 字典，否则 None。"""
+    import http.client
+
+    conn = None
     try:
-        with opener.open(req, timeout=timeout_sec) as resp:
-            if resp.status == 200:
-                return json.loads(resp.read().decode("utf-8", errors="replace"))
+        read_timeout = max(0.25, float(timeout_sec))
+        conn = http.client.HTTPConnection("127.0.0.1", int(port), timeout=min(0.25, read_timeout))
+        conn.connect()
+        if conn.sock is not None:
+            conn.sock.settimeout(read_timeout)
+        conn.request("GET", "/json/version")
+        resp = conn.getresponse()
+        if resp.status == 200:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
     except Exception:
         return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
     return None
 
 
@@ -674,6 +687,21 @@ def _resolve_desktop_dir(sys_name: str | None = None, home: Path | None = None) 
     return desktop if desktop.exists() else home_dir
 
 
+def get_downloads_dir(home: Path | None = None, sys_name: str | None = None) -> Path:
+    """跨平台定位浏览器默认下载目录（兼容中文 Linux XDG_DOWNLOAD_DIR=~/下载）。"""
+    home_dir = home or Path.home()
+    sys_low = (sys_name or platform.system()).lower()
+    if sys_low == "linux":
+        xdg_dl = _read_linux_xdg_user_dir("XDG_DOWNLOAD_DIR", home_dir)
+        if xdg_dl is not None:
+            return xdg_dl
+        zh_dl = home_dir / "下载"
+        if zh_dl.is_dir():
+            return zh_dl
+    dl = home_dir / "Downloads"
+    return dl if dl.exists() else home_dir
+
+
 def create_ai_chrome_shortcut(
     chrome_exe: str,
     profile_dir: Path | str,
@@ -835,7 +863,7 @@ def launch_ai_chrome(
     }
     launched_pid: int | None = None
     if platform.system().lower().startswith("win"):
-        # 优先使用 WMI Win32_Process.Create 拉起 Chrome，彻底脱离终端 Job Object，命令退出后不被系统连坐回收
+        # 优先使用 WMI Win32_Process.Create 拉起 Chrome，彻底脱离终端 Job Object，并通过 ShowWindow=7 (SW_SHOWMINNOACTIVE) 最小化无焦点启动
         try:
             ps_cmd_str = " ".join(f'"{c}"' if (" " in str(c) or "=" in str(c)) else str(c) for c in cmd)
             ps_escaped = ps_cmd_str.replace("'", "''")
@@ -844,7 +872,8 @@ def launch_ai_chrome(
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    f"$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = '{ps_escaped}' }}; "
+                    "$si = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]7 } -ClientOnly; "
+                    f"$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{ CommandLine = '{ps_escaped}'; ProcessStartupInformation = $si }}; "
                     "if ($r.ReturnValue -eq 0) { Write-Output $r.ProcessId } else { exit 1 }",
                 ],
                 capture_output=True,
@@ -864,10 +893,13 @@ def launch_ai_chrome(
                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
             )
             breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 7  # SW_SHOWMINNOACTIVE：最小化启动且不抢占当前前台焦点
             try:
-                proc = subprocess.Popen(cmd, creationflags=(base_flags | breakaway), **popen_kwargs)
+                proc = subprocess.Popen(cmd, creationflags=(base_flags | breakaway), startupinfo=si, **popen_kwargs)
             except OSError:
-                proc = subprocess.Popen(cmd, creationflags=base_flags, **popen_kwargs)
+                proc = subprocess.Popen(cmd, creationflags=base_flags, startupinfo=si, **popen_kwargs)
             launched_pid = proc.pid
     else:
         popen_kwargs["start_new_session"] = True
