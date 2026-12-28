@@ -43,9 +43,11 @@ def _get_sync_playwright():
     except ImportError as exc:
         raise RuntimeError("未安装 playwright；请改用 .venv Python 或先运行 python scripts/setup_skill.py --auto") from exc
 
+SKILL_VERSION = "1.7.0"
 DAEMON_HOST = "127.0.0.1"
 DAEMON_PORT = 19222
 SESSION_STATE_FILE = Path.home() / ".gemini" / "gemini-web-agent-sessions.json"
+_GEMINI_RESPONSE_SELECTOR = 'model-response, section[data-test-id="model-response"], [data-test-id="model-response"]'
 
 
 def _human_pause(page, min_ms: int = 700, max_ms: int = 1400) -> None:
@@ -55,12 +57,20 @@ def _human_pause(page, min_ms: int = 700, max_ms: int = 1400) -> None:
 
 
 def _human_fill(page, locator, text: str) -> None:
-    """拟人聚焦、输入并在发送前保留自然停顿（带真实键盘/焦点事件）。"""
+    """拟人聚焦、输入并在发送前保留自然停顿（AgentLimb 仅 Flow ProseMirror 短文本走真实键盘，其余走高速 fill 清空写入）。"""
+    content = text or ""
+    if _is_agentlimb_page(page):
+        cur_url = (getattr(page, "url", "") or "").lower()
+        if "flow.google.com" in cur_url and len(content) <= 250 and "\n" not in content and hasattr(locator, "type_real"):
+            locator.type_real(content)
+        else:
+            locator.fill(content)
+        _human_pause(page, 350, 650)
+        return
     locator.scroll_into_view_if_needed()
     _human_pause(page, 220, 420)
     locator.click()
     _human_pause(page, 450, 800)
-    content = text or ""
     if len(content) <= 180 and "\n" not in content:
         try:
             locator.fill("")
@@ -73,12 +83,18 @@ def _human_fill(page, locator, text: str) -> None:
     _human_pause(page, 1400, 2200)
 
 
-def _load_last_session(site: str) -> str:
-    """读取最近一次活跃的会话 URL（按站点 gemini / aistudio）。"""
+def _session_key(site: str, channel: str = "") -> str:
+    ch = (channel or "").strip().lower()
+    return f"{site}:{ch}" if ch == "a" else site
+
+
+def _load_last_session(site: str, channel: str = "") -> str:
+    """读取最近一次活跃的会话 URL（按站点与通道隔离，避免通道 A/B 不同账号误开对方私有会话）。"""
+    key = _session_key(site, channel)
     try:
         if SESSION_STATE_FILE.exists():
             data = json.loads(SESSION_STATE_FILE.read_text(encoding="utf-8"))
-            url = str(data.get(site, "")).strip()
+            url = str(data.get(key, "")).strip()
             if url.startswith("https://"):
                 return url
     except Exception:
@@ -86,8 +102,8 @@ def _load_last_session(site: str) -> str:
     return ""
 
 
-def _save_last_session(site: str, url: str) -> None:
-    """仅保存具体会话 URL（跳过空白首页和 new_chat），方便长任务跨轮/跨重启续接。"""
+def _save_last_session(site: str, url: str, channel: str = "") -> None:
+    """仅保存具体会话 URL（跳过空白首页和 new_chat），按站点与通道隔离方便跨轮续接。"""
     if not url or not url.startswith("https://"):
         return
     if site == "gemini" and not re.search(r"gemini\.google\.com/app/[^/?#]+", url):
@@ -96,6 +112,7 @@ def _save_last_session(site: str, url: str) -> None:
         "/new_chat" in url or not re.search(r"aistudio\.google\.com/prompts/[^/?#]+", url)
     ):
         return
+    key = _session_key(site, channel)
     try:
         SESSION_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         data = {}
@@ -104,7 +121,7 @@ def _save_last_session(site: str, url: str) -> None:
                 data = json.loads(SESSION_STATE_FILE.read_text(encoding="utf-8"))
             except Exception:
                 data = {}
-        data[site] = url
+        data[key] = url
         SESSION_STATE_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     except Exception:
         pass
@@ -128,7 +145,7 @@ def _short_model_name(raw: str) -> str:
     s = re.sub(r"\s+", " ", (raw or "")).strip()
     if not s:
         return ""
-    m = re.search(r"\b(gemini-[a-z0-9._-]+|lyria-[a-z0-9._-]+|gemma-[a-z0-9._-]+|deep-research-[a-z0-9._-]+)\b", s, re.IGNORECASE)
+    m = re.search(r"\b(gemini-[a-z0-9._-]+|lyria-[a-z0-9._-]+|gemma-[a-z0-9._-]+|deep-research-[a-z0-9._-]+|genie-[a-z0-9._-]+)\b", s, re.IGNORECASE)
     if m:
         return m.group(1)
     first_line = (raw or "").splitlines()[0].strip()
@@ -186,11 +203,15 @@ def _read_system_text(system_instruction: str, system_file: str) -> str:
 MODEL_OPTIONS = {
     "auto": ("bard-mode-option-8c46e95b1a07cecc", "自动"),
     "flash-lite": ("bard-mode-option-8c46e95b1a07cecc", "自动"),
-    "hydrogen": ("bard-mode-option-56fdd199312815e2", "Hydrogen"),
-    "4h": ("bard-mode-option-56fdd199312815e2", "Hydrogen"),
+    # 2026-12 实测：Web 端原 Hydrogen 槽位 (56fdd199312815e2) 已原地升级为 Helium，保留 hydrogen/4h 旧别名向后兼容
+    "flash": ("bard-mode-option-56fdd199312815e2", "Helium"),
+    "helium": ("bard-mode-option-56fdd199312815e2", "Helium"),
+    "4he": ("bard-mode-option-56fdd199312815e2", "Helium"),
+    "hydrogen": ("bard-mode-option-56fdd199312815e2", "Helium"),
+    "4h": ("bard-mode-option-56fdd199312815e2", "Helium"),
     "neon": ("bard-mode-option-e6fa609c3fa255c0", "Neon"),
     "4n": ("bard-mode-option-e6fa609c3fa255c0", "Neon"),
-    # Web 端已将 Argon/Pro 槽位升级替换为 4 Neon，保留旧别名向后兼容
+    # Web 端已将 Argon/Pro 槽位升级替换为 Neon，保留旧别名向后兼容
     "argon": ("bard-mode-option-e6fa609c3fa255c0", "Neon"),
     "4a": ("bard-mode-option-e6fa609c3fa255c0", "Neon"),
     "pro": ("bard-mode-option-e6fa609c3fa255c0", "Neon"),
@@ -205,6 +226,19 @@ def _import_platform_utils():
         sys.path.insert(0, scripts_dir)
     import platform_utils
     return platform_utils
+
+
+def _import_agentlimb_bridge():
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import agentlimb_bridge
+    return agentlimb_bridge
+
+
+def _is_agentlimb_page(obj) -> bool:
+    """判断 browser 或 page 是否运行在 AgentLimb Bridge 适配层。"""
+    return bool(getattr(obj, "_is_agentlimb", False))
 
 
 def _iter_devtools_active_port_files() -> list[Path]:
@@ -284,21 +318,70 @@ def wait_gemini_ready(page, timeout_ms: int = 45000) -> None:
         pass
 
 
-def get_gemini_page(browser, new_tab: bool = True, tab_url_hint: str = "", bring_to_front: bool = True):
-    """获取或打开 Gemini 标签页；复用模式支持按历史会话 URL 重连。"""
+def _new_background_page(context, browser, bring_to_front: bool = False):
+    """创建标签页：默认通过 CDP Target.createTarget(background=true) 或 AgentLimb active=false 纯后台静默建页，不弹窗不抢焦点。"""
+    if bring_to_front or _is_agentlimb_page(browser):
+        if _is_agentlimb_page(browser):
+            try:
+                page = context.new_page(active=bool(bring_to_front))
+            except TypeError:
+                page = context.new_page()
+            if bring_to_front:
+                page.bring_to_front()
+            return page
+        page = context.new_page()
+        page.bring_to_front()
+        return page
+
+    cdp = None
+    try:
+        cdp = browser.new_browser_cdp_session()
+        created = cdp.send("Target.createTarget", {"url": "about:blank", "background": True})
+        target_id = created.get("targetId") if isinstance(created, dict) else None
+        if target_id:
+            deadline = time.time() + 3.0
+            while time.time() < deadline:
+                for cand in list(context.pages):
+                    pc = None
+                    try:
+                        pc = context.new_cdp_session(cand)
+                        info = pc.send("Target.getTargetInfo").get("targetInfo") or {}
+                        if info.get("targetId") == target_id:
+                            return cand
+                    except Exception:
+                        continue
+                    finally:
+                        if pc is not None:
+                            try:
+                                pc.detach()
+                            except Exception:
+                                pass
+                time.sleep(0.08)
+    except Exception:
+        pass
+    finally:
+        if cdp is not None:
+            try:
+                cdp.detach()
+            except Exception:
+                pass
+    return context.new_page()
+
+
+def get_gemini_page(browser, new_tab: bool = True, tab_url_hint: str = "", bring_to_front: bool = False):
+    """获取或打开 Gemini 标签页；默认后台静默建页，复用模式支持按历史会话 URL 重连。"""
     context = browser.contexts[0] if browser.contexts else browser.new_context()
     if new_tab and not tab_url_hint:
-        for page in context.pages:
-            url = page.url or ""
-            if re.match(r"^https://gemini\.google\.com/app(?:/?(?:\?.*)?)$", url):
-                if page.locator("model-response").count() == 0:
-                    if bring_to_front:
-                        page.bring_to_front()
-                    wait_gemini_ready(page)
-                    return page
-        page = context.new_page()
-        if bring_to_front:
-            page.bring_to_front()
+        if not _is_agentlimb_page(browser):
+            for page in context.pages:
+                url = page.url or ""
+                if re.match(r"^https://gemini\.google\.com/app(?:/?(?:\?.*)?)$", url):
+                    if page.locator(_GEMINI_RESPONSE_SELECTOR).count() == 0:
+                        if bring_to_front:
+                            page.bring_to_front()
+                        wait_gemini_ready(page)
+                        return page
+        page = _new_background_page(context, browser, bring_to_front=bring_to_front)
         page.goto("https://gemini.google.com/app", wait_until="domcontentloaded", timeout=45000)
         wait_gemini_ready(page)
         return page
@@ -324,15 +407,13 @@ def get_gemini_page(browser, new_tab: bool = True, tab_url_hint: str = "", bring
     if tab_url_hint.startswith("https://"):
         target_url = tab_url_hint
     else:
-        last_url = _load_last_session("gemini")
+        last_url = _load_last_session("gemini", channel="a" if _is_agentlimb_page(browser) else "")
         if last_url and (not tab_url_hint or tab_url_hint in last_url):
             target_url = last_url
         elif tab_url_hint:
             raise RuntimeError(f"未找到匹配的 Gemini 标签页: {tab_url_hint}")
 
-    page = context.new_page()
-    if bring_to_front:
-        page.bring_to_front()
+    page = _new_background_page(context, browser, bring_to_front=bring_to_front)
     page.goto(target_url or "https://gemini.google.com/app", wait_until="domcontentloaded", timeout=45000)
     wait_gemini_ready(page)
     return page
@@ -445,44 +526,59 @@ def _gemini_import_code(page, code_folder: str = "", github_repo: str = "") -> d
         folder_p = Path(folder_raw).expanduser().resolve()
         if not folder_p.is_dir():
             raise FileNotFoundError(f"待导入代码目录不存在: {folder_raw}")
-        try:
-            _open_import_code_dialog()
-            folder_btn = page.locator(
-                'button:has-text("Upload folder"), button:has-text("上传文件夹")'
-            ).first
-            folder_btn.wait_for(state="visible", timeout=10000)
-            with page.expect_file_chooser(timeout=15000) as fc_info:
-                folder_btn.click()
-            fc_info.value.set_files(str(folder_p))
-            page.wait_for_timeout(2000)
-            imported["code_folder"] = str(folder_p)
-            imported["code_import_mode"] = "upload_folder"
-        except Exception:
-            # 关闭可能残留的弹窗，降级打包 ZIP 走普通上传确保不中断任务
-            cancel_btn = page.locator('button[aria-label*="Cancel code import" i], button[aria-label*="取消"]').first
-            if cancel_btn.count() > 0 and cancel_btn.is_visible():
-                cancel_btn.click()
-                page.wait_for_timeout(250)
+        if _is_agentlimb_page(page):
             zip_file = _zip_code_folder_fallback(folder_p)
             _gemini_attach_files(page, [str(zip_file)])
             imported["code_folder"] = str(folder_p)
             imported["code_import_mode"] = "zip_fallback"
             imported["fallback_zip"] = str(zip_file)
+        else:
+            try:
+                _open_import_code_dialog()
+                folder_btn = page.locator(
+                    'button:has-text("Upload folder"), button:has-text("上传文件夹")'
+                ).first
+                folder_btn.wait_for(state="visible", timeout=10000)
+                with page.expect_file_chooser(timeout=15000) as fc_info:
+                    folder_btn.click()
+                fc_info.value.set_files(str(folder_p))
+                page.wait_for_timeout(2000)
+                imported["code_folder"] = str(folder_p)
+                imported["code_import_mode"] = "upload_folder"
+            except Exception:
+                # 关闭可能残留的弹窗，降级打包 ZIP 走普通上传确保不中断任务
+                cancel_btn = page.locator('button[aria-label*="Cancel code import" i], button[aria-label*="取消"]').first
+                if cancel_btn.count() > 0 and cancel_btn.is_visible():
+                    cancel_btn.click()
+                    page.wait_for_timeout(250)
+                zip_file = _zip_code_folder_fallback(folder_p)
+                _gemini_attach_files(page, [str(zip_file)])
+                imported["code_folder"] = str(folder_p)
+                imported["code_import_mode"] = "zip_fallback"
+                imported["fallback_zip"] = str(zip_file)
 
     return imported
 
 
 def select_entry_mode(page, entry: str) -> None:
-    """在新对话页切换「对话/Chat」或「任务/Task」模式（兼容最高 15s 异步延迟渲染的分段切换器）。"""
+    """在新对话页切换「对话/Chat」或「任务/Task」模式（兼容延迟渲染与无分段按钮的新版精简 UI）。"""
     seg_or_btn = (
         'gem-segmented-button button:visible, '
         'button:text-is("任务"):visible, '
         'button:text-is("Task"):visible'
     )
-    try:
-        page.locator(seg_or_btn).first.wait_for(state="visible", timeout=15000)
-    except Exception:
-        pass
+    deadline = time.time() + 15.0
+    textbox_seen_at: float | None = None
+    while time.time() < deadline:
+        if page.locator(seg_or_btn).count() > 0:
+            break
+        if page.locator('div[role="textbox"]:visible').count() > 0:
+            if textbox_seen_at is None:
+                textbox_seen_at = time.time()
+            # 输入框就绪后最多再等 2.5s 分段按钮异步水合，避免精简 UI 白白空等 15s
+            elif (time.time() - textbox_seen_at) >= 2.5:
+                break
+        page.wait_for_timeout(250)
     labels = ("任务", "Task") if entry.strip().lower() == "task" else ("对话", "Chat")
     for label in labels:
         btn = page.locator(f'gem-segmented-button button:has-text("{label}"), button:text-is("{label}")').first
@@ -493,7 +589,9 @@ def select_entry_mode(page, entry: str) -> None:
                     page.wait_for_timeout(200)
                     if (btn.get_attribute("aria-pressed") or "").lower() == "true":
                         break
-            page.wait_for_timeout(450)
+                page.wait_for_timeout(750)
+            else:
+                page.wait_for_timeout(450)
             return
 
 
@@ -648,7 +746,8 @@ DOM_STATUS_EVAL_JS = r"""(() => {
 
     // 2. 显式流式生成指示器检测
     const streamingIndicator = findVisible(
-        'model-response[is-streaming="true"], .streaming-indicator, ' +
+        'model-response[is-streaming="true"], [data-test-id="model-response"][data-turn-status="streaming"], ' +
+        '[data-test-id="model-response"][data-turn-status="pending"], .streaming-indicator, ' +
         'mat-progress-bar[mode="indeterminate"], .loading-indicator'
     );
 
@@ -668,7 +767,7 @@ DOM_STATUS_EVAL_JS = r"""(() => {
         'button[aria-label*="Good response" i], button[aria-label*="赞"]'
     );
 
-    const resps = document.querySelectorAll('model-response');
+    const resps = document.querySelectorAll('model-response, section[data-test-id="model-response"], [data-test-id="model-response"]');
     const last = resps[resps.length - 1];
     const waitingBanner = last?.querySelector('spark-waiting-for-user-banner')?.innerText?.trim() || '';
     const goalFooter = last?.querySelector('remy-goal-status-footer')?.innerText?.trim() || '';
@@ -677,7 +776,7 @@ DOM_STATUS_EVAL_JS = r"""(() => {
     const imgs = Array.from(last?.querySelectorAll('img') || []).map(i => i.src).filter(s => s && !s.startsWith('data:image/svg'));
 
     let responseText = '';
-    const lastTextEl = last?.querySelector('message-content, .markdown, .model-response-text');
+    const lastTextEl = last?.querySelector('[data-model-response-turn-id], message-content, .markdown, .model-response-text');
     if (lastTextEl) {
         responseText = (lastTextEl.innerText || lastTextEl.textContent || '').trim();
     } else if (mc) {
@@ -685,22 +784,27 @@ DOM_STATUS_EVAL_JS = r"""(() => {
     } else {
         const candidates = document.querySelectorAll(
             'model-response .markdown, model-response message-content, ' +
+            '[data-test-id="model-response"] [data-model-response-turn-id], [data-model-response-turn-id], ' +
             '.model-response-text, ms-chat-turn[data-role="model"] .turn-content, ' +
             '[data-message-author-role="model"]'
         );
         if (candidates.length > 0) {
             const lastEl = candidates[candidates.length - 1];
             responseText = (lastEl.innerText || lastEl.textContent || '').trim();
+        } else if (last) {
+            responseText = (last.innerText || last.textContent || '').trim();
         }
     }
 
     const hasStopBtn = Boolean(stopBtn);
     const hasStreamingIndicator = Boolean(streamingIndicator);
     const isRunning = hasStopBtn || hasStreamingIndicator;
+    const rawModelLabel = document.querySelector('button[data-test-id="bard-mode-menu-button"]')?.innerText || '';
+    const cleanModelLabel = rawModelLabel.replace(/\s*keyboard_arrow_down\s*/g, ' ').replace(/\s+/g, ' ').trim();
 
     return {
         url: location.href,
-        model: document.querySelector('button[data-test-id="bard-mode-menu-button"]')?.innerText?.trim() || '',
+        model: cleanModelLabel,
         running: isRunning,
         hasStopBtn: hasStopBtn,
         hasStreamingIndicator: hasStreamingIndicator,
@@ -743,21 +847,21 @@ def execute_ask(
     files: list[str] | None = None,
     code_folder: str = "",
     github_repo: str = "",
-    bring_to_front: bool = True,
+    bring_to_front: bool = False,
     _return_handle: bool = False,
 ) -> dict:
-    """在外部 Chrome 的 Gemini 网页中执行提问或异步任务（默认 Task 模式，支持文件/文件夹/GitHub 代码导入）。"""
+    """在外部 Chrome 的 Gemini 网页中执行提问或异步任务（默认 Task 模式，后台静默运行，支持文件/文件夹/GitHub 代码导入）。"""
     t0 = time.time()
     file_paths = _validate_files(files)
     page = get_gemini_page(browser, new_tab=new_tab, tab_url_hint=tab_url_hint, bring_to_front=bring_to_front)
 
-    before_count = page.locator("model-response").count()
+    before_count = page.locator(_GEMINI_RESPONSE_SELECTOR).count()
     is_fresh_chat = before_count == 0 and not re.search(r"gemini\.google\.com/app/[^/?#]+", page.url or "")
     effective_entry = _resolve_ask_entry(entry, tool=tool, thinking=thinking)
     if is_fresh_chat:
         select_entry_mode(page, effective_entry)
 
-    chosen_model = model or ("hydrogen" if is_fresh_chat else "")
+    chosen_model = model or ("helium" if is_fresh_chat else "")
     if chosen_model:
         active_model = select_model(page, chosen_model)
     else:
@@ -778,31 +882,64 @@ def execute_ask(
     textbox = page.locator('div[role="textbox"]').first
     _human_fill(page, textbox, prompt)
 
-    send_btn = page.locator('button[aria-label="发送"], button[aria-label*="Send" i], button.send-button').first
+    send_btn = page.locator(
+        'button[aria-label="发送"]:visible, button[aria-label="Send message"]:visible, '
+        'button[aria-label="Submit"]:visible, button.send-button:visible, '
+        'button[aria-label*="Send" i]:visible'
+    ).first
     if send_btn.count() > 0 and send_btn.is_visible():
+        # AgentLimb 下先用零阻塞 JS click（实测 0.05s 即提交）；若撞上慢水合则在后续重试里补发及降级 trusted_click
         send_btn.click()
     else:
         textbox.press("Enter")
 
-    # 防止后台/新建页面首点击未触发提交：短暂确认输入是否清空或已生成新响应，必要时补按 Enter
-    page.wait_for_timeout(800)
-    if page.locator("model-response").count() == before_count:
+    def _ask_started() -> bool:
+        if page.locator(_GEMINI_RESPONSE_SELECTOR).count() > before_count:
+            return True
+        if not (textbox.inner_text() or "").strip():
+            # 输入框已被提交清空，若页面已进入 Stop/typing 状态或拿到 /app/<id> 会话即视为已启动
+            stop_now = page.locator('button[aria-label*="Stop" i]:visible, button[aria-label*="停止"]:visible').first
+            if stop_now.count() > 0 or "/app/" in (page.url or ""):
+                return True
+        return False
+
+    # 防止后台/新建页面首点击撞上前端慢水合：间隔 1.2s 补点快速 JS click（实测水合完 0.05s 提交），连续未清框才降级 Enter/trusted_click
+    last_retry_ts = time.time()
+    for idx in range(5 if _is_agentlimb_page(page) else 1):
+        page.wait_for_timeout(1200 if idx > 0 else 900)
+        if _ask_started():
+            break
         try:
             still_text = (textbox.inner_text() or "").strip()
-            if still_text:
+            if not still_text:
+                continue
+            if send_btn.count() > 0 and send_btn.is_visible():
+                if _is_agentlimb_page(page) and idx == 4 and hasattr(send_btn, "trusted_click"):
+                    send_btn.trusted_click()
+                else:
+                    send_btn.click()
+            else:
                 textbox.focus()
                 textbox.press("Enter")
+            last_retry_ts = time.time()
         except Exception:
             pass
 
     if async_send:
-        # 异步任务发射模式：等 URL 分配会话 ID 或出现响应节点后即刻返回
-        deadline = time.time() + 15
+        # 异步任务发射模式：等 URL 分配会话 ID、进入生成态或框已清空即返回；未清空则每 2s 补点快速发送
+        deadline = time.time() + 18
         while time.time() < deadline:
-            if "/app/" in (page.url or "") or page.locator("model-response").count() > before_count:
+            if _ask_started():
                 break
+            if _is_agentlimb_page(page) and (time.time() - last_retry_ts) >= 2.0:
+                try:
+                    if (textbox.inner_text() or "").strip() and send_btn.count() > 0 and send_btn.is_visible():
+                        send_btn.click()
+                        last_retry_ts = time.time()
+                except Exception:
+                    pass
             page.wait_for_timeout(300)
-        _save_last_session("gemini", page.url)
+        _save_last_session("gemini", page.url, channel="a" if _is_agentlimb_page(page) else "")
         out = {
             "status": "dispatched",
             "entry": effective_entry,
@@ -819,13 +956,21 @@ def execute_ask(
 
     deadline = time.time() + timeout_sec
     while time.time() < deadline:
-        if page.locator("model-response").count() > before_count:
+        if page.locator(_GEMINI_RESPONSE_SELECTOR).count() > before_count or _ask_started():
             break
+        # 慢水合场景：输入框仍有文本且距上次重试 >= 2.0s 时优先补发零阻塞 JS click
+        if _is_agentlimb_page(page) and (time.time() - last_retry_ts) >= 2.0:
+            try:
+                if (textbox.inner_text() or "").strip() and send_btn.count() > 0 and send_btn.is_visible():
+                    send_btn.click()
+                    last_retry_ts = time.time()
+            except Exception:
+                pass
         page.wait_for_timeout(300)
     else:
         raise TimeoutError("等待 Gemini 网页端开始输出超时。")
 
-    latest_resp = page.locator("model-response").nth(before_count)
+    latest_resp = page.locator(_GEMINI_RESPONSE_SELECTOR).nth(before_count)
     wait_response_complete(page, latest_resp, deadline)
 
     start_btn = latest_resp.locator('button:has-text("开始研究"), button:has-text("Start research")').first
@@ -834,8 +979,10 @@ def execute_ask(
         page.wait_for_timeout(1000)
         wait_response_complete(page, latest_resp, deadline)
 
+    if bring_to_front and _is_agentlimb_page(page):
+        page.bring_to_front()
     res = extract_latest_result(page)
-    _save_last_session("gemini", res.get("url") or page.url)
+    _save_last_session("gemini", res.get("url") or page.url, channel="a" if _is_agentlimb_page(page) else "")
     res["status"] = "ok"
     if attached_files:
         res["attached_files"] = attached_files
@@ -845,9 +992,11 @@ def execute_ask(
     return res
 
 
-def execute_fetch(browser, tab_url_hint: str) -> dict:
+def execute_fetch(browser, tab_url_hint: str, bring_to_front: bool = False) -> dict:
     """回收异步任务或已有会话标签页的最新状态与结果。"""
-    page = get_gemini_page(browser, new_tab=False, tab_url_hint=tab_url_hint)
+    page = get_gemini_page(browser, new_tab=False, tab_url_hint=tab_url_hint, bring_to_front=bring_to_front)
+    if bring_to_front and _is_agentlimb_page(page):
+        page.bring_to_front()
     res = extract_latest_result(page)
     res["status"] = "running" if res.get("running") else "ok"
     return res
@@ -865,12 +1014,12 @@ def _parse_usage_block(text: str) -> dict:
 
 
 def execute_usage(browser) -> dict:
-    """打开临时标签页抓取 https://gemini.google.com/usage 网页端实时用量限额。"""
+    """打开后台临时标签页抓取 https://gemini.google.com/usage 网页端实时用量限额。"""
     ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-    page = ctx.new_page()
+    page = _new_background_page(ctx, browser, bring_to_front=False)
     try:
         page.goto("https://gemini.google.com/usage", wait_until="domcontentloaded", timeout=30000)
-        page.locator('[data-testid="current-usage"], [data-usage-island-root]').first.wait_for(
+        page.locator('[data-testid="current-usage"], [data-testid="weekly-usage"]').first.wait_for(
             state="visible", timeout=20000
         )
         raw = page.evaluate(
@@ -942,7 +1091,7 @@ def execute_task_network(browser, action: str = "status") -> dict:
         raise ValueError(f"不支持的 task-net action: {action}（仅支持 status | enable | disable）")
 
     ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-    page = ctx.new_page()
+    page = _new_background_page(ctx, browser, bring_to_front=False)
     try:
         page.goto("https://gemini.google.com/gemini-spark", wait_until="domcontentloaded", timeout=30000)
         page.locator(_SPARK_NETWORK_SWITCH_SEL + ', button[role="switch"]').first.wait_for(
@@ -999,43 +1148,72 @@ def execute_task_network(browser, action: str = "status") -> dict:
 
 
 AISTUDIO_MODEL_MAP = {
-    "neon": "Gemini 4 Neon",
-    "4n": "Gemini 4 Neon",
-    "hydrogen": "Gemini 4 Hydrogen",
-    "4h": "Gemini 4 Hydrogen",
-    "argon": "Gemini 4 Argon",
-    "4a": "Gemini 4 Argon",
+    "neon": "Gemini Neon",
+    "4n": "Gemini Neon",
+    "helium": "Gemini Helium",
+    "4he": "Gemini Helium",
+    "he": "Gemini Helium",
+    "hydrogen": "Gemini Hydrogen",
+    "4h": "Gemini Hydrogen",
+    "argon": "Gemini Neon",
+    "4a": "Gemini Neon",
+    "carbon": "Gemini Carbon",
+    "4c": "Gemini Carbon",
+    "nano": "Nano Banana 3",
+    "nano3": "Nano Banana 3",
+    "nano-3": "Nano Banana 3",
+    "nano2.1": "Nano Banana 2.1",
 }
 
 _AISTUDIO_MODEL_IDS = {
     "neon": "gemini-4-neon",
     "4n": "gemini-4-neon",
+    "helium": "gemini-helium",
+    "4he": "gemini-helium",
+    "he": "gemini-helium",
     "hydrogen": "gemini-4-hydrogen",
     "4h": "gemini-4-hydrogen",
-    "argon": "gemini-4-argon",
-    "4a": "gemini-4-argon",
+    # Argon 已于 2026-12-15 弃用并从 Playground/Build 移除，默认映射至非 Paid 旗舰 Neon
+    "argon": "gemini-4-neon",
+    "4a": "gemini-4-neon",
+    "carbon": "gemini-4-carbon",
+    "4c": "gemini-4-carbon",
     "flash": "gemini-3.8-flash",
     "flash-lite": "gemini-3.5-flash-lite",
-    "decision": "gemini-decision-1",
-    "nano": "gemini-nano-banana-2.1",
+    "decision": "gemini-decision-2",
+    "decision2": "gemini-decision-2",
+    "decision1": "gemini-decision-1",
+    "nano": "gemini-nano-banana-3",
+    "nano3": "gemini-nano-banana-3",
+    "nano-3": "gemini-nano-banana-3",
     "nano2.1": "gemini-nano-banana-2.1",
     "nano-pro": "gemini-3-pro-image",
     "nano2": "gemini-3.1-flash-image",
     "nano-lite": "gemini-3.1-flash-lite-image",
     "omni": "gemini-omni-1.2-flash",
     "omni1.2": "gemini-omni-1.2-flash",
-    "omni1.1": "gemini-omni-1.1-flash",
+    "omni1.1": "gemini-omni-1.2-flash",
     "tts": "gemini-3.8-flash-tts",
     "flash-tts": "gemini-3.8-flash-tts",
     "tts-lite": "gemini-3.8-flash-lite-tts",
-    "lyria": "lyria-3.5",
+    "lyria": "lyria-4",
+    "lyria4": "lyria-4",
+    "music": "lyria-4",
     "lyria3.5": "lyria-3.5",
-    "music": "lyria-3.5",
     "lyria-pro": "lyria-3-pro-preview",
     "lyria-clip": "lyria-3-clip-preview",
     "research": "deep-research-preview-04-2026",
     "research-max": "deep-research-max-preview-04-2026",
-    "transcribe": "gemini-3.5-transcribe",
+    "transcribe": "gemini-transcribe-1",
+    "transcribe1": "gemini-transcribe-1",
+    "transcribe3.5": "gemini-3.5-transcribe",
+    "live": "gemini-live-1",
+    "live1": "gemini-live-1",
+    "live-duplex": "gemini-live-duplex-1",
+    "live-translate": "gemini-4-live-translate",
+    "transcribe-live": "gemini-transcribe-live-1",
+    "genie": "genie-4",
+    "genie4": "genie-4",
     "gemma-31b": "gemma-4-31b-it",
     "gemma-26b": "gemma-4-26b-a4b-it",
 }
@@ -1046,7 +1224,7 @@ def _resolve_aistudio_model_id(model: str) -> str:
     key = model.strip().lower()
     if key in _AISTUDIO_MODEL_IDS:
         return _AISTUDIO_MODEL_IDS[key]
-    if key.startswith(("gemini-", "lyria-", "deep-research-", "gemma-", "antigravity-")):
+    if key.startswith(("gemini-", "lyria-", "deep-research-", "gemma-", "antigravity-", "genie-")):
         return key
     return ""
 
@@ -1068,9 +1246,9 @@ def _get_aistudio_page(
     new_tab: bool = True,
     tab_url_hint: str = "",
     required_path: str = "/prompts",
-    bring_to_front: bool = True,
+    bring_to_front: bool = False,
 ):
-    """获取或新建 AI Studio 标签页；复用模式支持优先选已有同类型对话并按历史 URL 重连。"""
+    """获取或新建 AI Studio 标签页；默认后台静默建页，复用模式支持优先选已有同类型对话并按历史 URL 重连。"""
     context = browser.contexts[0] if browser.contexts else browser.new_context()
     if not new_tab or tab_url_hint:
         matched_pages = [
@@ -1095,15 +1273,13 @@ def _get_aistudio_page(
         if tab_url_hint.startswith("https://"):
             target_url = tab_url_hint
         else:
-            last_url = _load_last_session("aistudio") if required_path == "/prompts" else ""
+            last_url = _load_last_session("aistudio", channel="a" if _is_agentlimb_page(browser) else "") if required_path == "/prompts" else ""
             if last_url and (not tab_url_hint or tab_url_hint in last_url):
                 target_url = last_url
             elif tab_url_hint:
                 raise RuntimeError(f"未找到匹配的 AI Studio 标签页: {tab_url_hint}")
 
-    page = context.new_page()
-    if bring_to_front:
-        page.bring_to_front()
+    page = _new_background_page(context, browser, bring_to_front=bring_to_front)
     page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
     page.locator(ready_selector).first.wait_for(state="visible", timeout=30000)
     # 从容等待前端鉴权、项目配置与风控脚本水合完成（像真人浏览那样留足初始停顿）
@@ -1217,19 +1393,27 @@ def _aistudio_select_playground_model(page, model: str) -> str:
     page.wait_for_timeout(500)
     clicked = page.evaluate(
         """({targetLower, allowPaid}) => {
-            const containers = document.querySelectorAll('.cdk-overlay-pane, [role="dialog"], ms-model-selector');
+            const containers = document.querySelectorAll('.cdk-overlay-pane, [role="dialog"], ms-model-selector, ms-sliding-right-panel');
             const scope = containers.length ? containers : [document.body];
             const candidates = [];
+            const skipBtnRe = /^(star|content_copy|developer_guide|close|info|arrow_back)$/i;
             for (const root of scope) {
-                for (const el of root.querySelectorAll('button, [role="option"], ms-model-card, .model-card, tr, li')) {
+                for (const el of root.querySelectorAll('ms-model-carousel-row, button.model-option, button, [role="option"], ms-model-card, .model-card, tr, li')) {
                     const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
-                    if (!txt || txt.length > 260) continue;
+                    if (!txt || txt.length > 650 || skipBtnRe.test(txt)) continue;
+                    const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+                    if (aria && (/favorite|star|copy|documentation|docs|close/.test(aria))) continue;
                     const lower = txt.toLowerCase();
                     if (!lower.includes(targetLower)) continue;
                     const hasPaid = /\\bpaid\\b/i.test(txt);
                     if (!allowPaid && hasPaid) continue;
                     const rect = el.getBoundingClientRect();
-                    if (rect.width > 0 && rect.height > 0) {
+                    const __winMin = (window.innerWidth === 0 || window.innerHeight === 0);
+                    const __st = window.getComputedStyle(el);
+                    const __vis = __winMin
+                        ? (__st && __st.display !== 'none' && __st.visibility !== 'hidden' && parseFloat(__st.opacity || '1') > 0)
+                        : (rect.width > 0 && rect.height > 0);
+                    if (__vis) {
                         candidates.push({ el, score: txt.length });
                     }
                 }
@@ -1292,7 +1476,7 @@ def _aistudio_tune_playground_max(page, thinking_level: str = "max", max_output:
         tl_norm = alias_map.get(tl_mode, tl_mode)
 
     if tl_norm:
-        tl = page.locator('mat-select[aria-label="Thinking Level"]').first
+        tl = page.locator('mat-select[aria-label="Thinking Level" i], mat-select[aria-label*="Thinking" i]').first
         if tl.count() > 0 and tl.is_visible():
             cur_tl = re.sub(r"\s+", " ", (tl.inner_text() or "")).strip().lower()
             already_match = (
@@ -1377,9 +1561,19 @@ def _aistudio_playground_is_running(page) -> bool:
     return bool(
         page.evaluate(
             """() => {
-                for (const b of document.querySelectorAll('button')) {
+                const __winMin = (window.innerWidth === 0 || window.innerHeight === 0);
+                const fa = document.querySelector('button[aria-label="Flow Agent"][aria-pressed="true"], button[aria-label*="智能体"][aria-pressed="true"]');
+            if (fa) {
+                fa.click();
+                return true;
+            }
+            for (const b of document.querySelectorAll('button')) {
                     const rect = b.getBoundingClientRect();
-                    if (rect.width <= 0 || rect.height <= 0) continue;
+                    const __st = window.getComputedStyle(b);
+                    const __vis = __winMin
+                        ? (__st && __st.display !== 'none' && __st.visibility !== 'hidden' && parseFloat(__st.opacity || '1') > 0)
+                        : (rect.width > 0 && rect.height > 0);
+                    if (!__vis) continue;
                     const txt = (b.innerText || '').trim();
                     const aria = (b.getAttribute('aria-label') || '').trim();
                     if (/\\b(Stop|Cancel)\\b/i.test(txt) || /\\b(Stop|Cancel)\\b/i.test(aria)) return true;
@@ -1531,9 +1725,10 @@ def _save_blob_url(page, blob_url: str, out_dir: Path, prefix: str, default_ext:
     return _save_data_url(data_url, out_dir, prefix, default_ext=default_ext)
 
 
-def _aistudio_extract_playground_result(page, download_dir: str = "") -> dict:
-    """触发虚拟滚动渲染并提取最后一轮模型回答与生成媒体（图片/视频）。"""
-    page.bring_to_front()
+def _aistudio_extract_playground_result(page, download_dir: str = "", bring_to_front: bool = False) -> dict:
+    """触发虚拟滚动渲染并提取最后一轮模型回答与生成媒体（默认不切前台抢焦点）。"""
+    if bring_to_front:
+        page.bring_to_front()
     turns = page.locator("ms-chat-turn")
     if turns.count() > 0:
         turns.last.scroll_into_view_if_needed()
@@ -1725,18 +1920,18 @@ def _aistudio_run_tts(
 
 
 _AISTUDIO_FALLBACK_ORDER = {
-    "gemini-4-neon": "gemini-4-hydrogen",
-    "gemini-4-argon": "gemini-4-hydrogen",
-    "gemini-4-carbon": "gemini-4-hydrogen",
-    "gemini-4-hydrogen": "gemini-3.8-flash",
-    "gemini-3.8-flash": "gemini-3.5-flash-lite",
+    "gemini-helium": "gemini-4-neon",
+    "gemini-4-neon": "gemini-helium",
+    "gemini-4-hydrogen": "gemini-helium",
+    "gemini-4-argon": "gemini-4-neon",
+    "gemini-3.8-flash": "gemini-helium",
 }
 
 
 _CROSS_CHANNEL_FALLBACK_HINTS = {
     "aistudio": "建议切换备用额度：当前 AI Studio 暂不可用/高负载限流，建议改派 Gemini Web（gemini.google.com/app 的 `ask --entry task / chat` 使用独立 Pro 额度池与云端 Linux 主机），或查看本地 Antigravity / 其他客户端可用额度。",
     "gemini": "建议切换备用额度：当前 Gemini Web 额度已近见底或暂不可用，建议改用 AI Studio Playground（aistudio.google.com `key_off` 独立免费额度池）或本地模型额度。",
-    "flow": "建议切换备用额度：当前 Google Flow 点数不足或暂不可用，生图可改走 AI Studio Playground（`--model nano2.1`），生视频可改用 AI Studio `omni1.2`（走 key_off 独立额度不扣 Flow 点数）。",
+    "flow": "建议切换备用额度：当前 Google Flow 点数不足或暂不可用，生图可改走 AI Studio Playground（`--model nano3` 或 `nano2.1`），生视频可改用 AI Studio `omni1.2`（走 key_off 独立额度不扣 Flow 点数）。",
 }
 
 
@@ -1753,7 +1948,7 @@ def _cross_channel_fallback_hint(site: str, err: str = "") -> str:
 
 
 def _is_high_demand_error(err_text: str) -> bool:
-    """判断错误文本是否为 AI Studio / Gemini 临时高需求 503 限流拥堵或付费墙权限错误（可自动降级至免费主力模型）。"""
+    """判断错误文本是否为 AI Studio / Gemini 临时高需求 503 限流拥堵。"""
     return bool(
         re.search(
             r"503|service is unavailable|isn't available right now|please wait a minute and try again|high demand|spikes in demand|error\s*14|resource exhausted|temporarily unavailable|permission denied|权限遭拒|check your account permissions",
@@ -1792,16 +1987,16 @@ def execute_playground(
     include_thoughts: bool = False,
     title: str = "",
     fallback_model: str = "auto",
-    bring_to_front: bool = True,
+    bring_to_front: bool = False,
     _return_handle: bool = False,
     _tried_fallback: bool = False,
 ) -> dict:
-    """在 AI Studio Playground 全工作台执行对话/生图/生视频/Lyria音乐/TTS配音/Deep Research。"""
+    """在 AI Studio Playground 全工作台执行对话/生图/生视频/Lyria音乐/TTS配音/Deep Research（默认后台静默）。"""
     t0 = time.time()
     file_paths = _validate_files(files)
     sys_text = _read_system_text(system_instruction, system_file)
     explicit_model = (model or "").strip()
-    nav_model = explicit_model or "hydrogen"
+    nav_model = explicit_model or "helium"
     model_id = _resolve_aistudio_model_id(nav_model)
     target_url = (
         f"https://aistudio.google.com/prompts/new_chat?model={model_id}"
@@ -1838,7 +2033,7 @@ def execute_playground(
 
     before_turns = page.locator("ms-chat-turn").count()
     is_fresh_session = before_turns == 0 and "/new_chat" in cur_url
-    need_model_pick = explicit_model or ("hydrogen" if is_fresh_session else "")
+    need_model_pick = explicit_model or ("helium" if is_fresh_session else "")
     if need_model_pick and (not new_tab or not model_id or (model_id not in cur_url)):
         active_model = _short_model_name(_aistudio_select_playground_model(page, need_model_pick))
     else:
@@ -1867,12 +2062,12 @@ def execute_playground(
                 break
             page.wait_for_timeout(300)
         if _return_handle:
-            _save_last_session("aistudio", page.url)
+            _save_last_session("aistudio", page.url, channel="a" if _is_agentlimb_page(page) else "")
             drive_id = _extract_aistudio_drive_id(page.url)
             set_title = ""
         else:
             set_title = _aistudio_set_prompt_title(page, title) if title else ""
-            _save_last_session("aistudio", page.url)
+            _save_last_session("aistudio", page.url, channel="a" if _is_agentlimb_page(page) else "")
             drive_id = _extract_aistudio_drive_id(page.url)
         out = {
             "status": "dispatched",
@@ -1945,10 +2140,10 @@ def execute_playground(
     else:
         raise TimeoutError(f"等待 AI Studio Playground 输出超时。{_cross_channel_fallback_hint('aistudio')}")
 
-    extracted = _aistudio_extract_playground_result(page, download_dir=download_dir)
+    extracted = _aistudio_extract_playground_result(page, download_dir=download_dir, bring_to_front=bring_to_front)
     _aistudio_wait_saved_url(page, timeout_sec=5.0)
     set_title = _aistudio_set_prompt_title(page, title) if title else ""
-    _save_last_session("aistudio", page.url)
+    _save_last_session("aistudio", page.url, channel="a" if _is_agentlimb_page(page) else "")
     drive_id = _extract_aistudio_drive_id(page.url)
     thoughts_raw = extracted.get("thoughts", "") or ""
     return {
@@ -1995,7 +2190,7 @@ def execute_attach(
     if inferred_site == "gemini":
         page = get_gemini_page(browser, new_tab=False, tab_url_hint=tab_url_hint)
         attached = _gemini_attach_files(page, file_paths)
-        _save_last_session("gemini", page.url)
+        _save_last_session("gemini", page.url, channel="a" if _is_agentlimb_page(page) else "")
     else:
         page = _get_aistudio_page(
             browser,
@@ -2005,7 +2200,7 @@ def execute_attach(
             tab_url_hint=tab_url_hint,
         )
         attached = _aistudio_attach_files(page, file_paths)
-        _save_last_session("aistudio", page.url)
+        _save_last_session("aistudio", page.url, channel="a" if _is_agentlimb_page(page) else "")
 
     return {
         "status": "attached",
@@ -2098,8 +2293,12 @@ def _aistudio_build_configure(page, model: str = "", framework: str = "") -> Non
         allow_paid = "paid" in model.lower()
         fallback = ""
         if not allow_paid:
-            if "neon" in resolved.lower() or "argon" in resolved.lower() or "carbon" in resolved.lower():
-                fallback = "Gemini 4 Hydrogen"
+            if "neon" in resolved.lower():
+                fallback = "Gemini Helium"
+            elif "helium" in resolved.lower():
+                fallback = "Gemini Hydrogen"
+            elif "argon" in resolved.lower():
+                fallback = "Gemini Helium"
         _pick_mat_select(
             page.locator('mat-select[aria-label="Select the model for chat"]').first,
             resolved,
@@ -2178,8 +2377,9 @@ def execute_build(
     extract: bool = False,
     async_send: bool = False,
     timeout_sec: int = 300,
+    bring_to_front: bool = False,
 ) -> dict:
-    """在 AI Studio Build (aistudio.google.com/apps) 创建/修改应用，或导出项目 ZIP。"""
+    """在 AI Studio Build (aistudio.google.com/apps) 创建/修改应用，或导出项目 ZIP（默认后台静默）。"""
     if not prompt and not download_dir:
         raise ValueError("build 命令至少需要提供 --prompt 或 --download-dir")
 
@@ -2202,6 +2402,7 @@ def execute_build(
         new_tab=not bool(app_url),
         tab_url_hint=app_url,
         required_path="/apps",
+        bring_to_front=bring_to_front,
     )
 
     if prompt:
@@ -2245,12 +2446,21 @@ def execute_build(
         while time.time() < deadline:
             body_state = page.evaluate(
                 """() => {
+                    const __winMin = (window.innerWidth === 0 || window.innerHeight === 0);
                     const sendBtn = document.querySelector('button[aria-label="Send"]');
-                    const sendReady = !!(sendBtn && !sendBtn.disabled && sendBtn.getBoundingClientRect().width > 0);
+                    const sendSt = sendBtn ? window.getComputedStyle(sendBtn) : null;
+                    const sendVis = sendBtn && (__winMin
+                        ? (sendSt && sendSt.display !== 'none' && sendSt.visibility !== 'hidden' && parseFloat(sendSt.opacity || '1') > 0)
+                        : (sendBtn.getBoundingClientRect().width > 0));
+                    const sendReady = !!(sendBtn && !sendBtn.disabled && sendVis);
                     let stopping = false;
                     for (const b of document.querySelectorAll('button')) {
                         const rect = b.getBoundingClientRect();
-                        if (rect.width <= 0 || rect.height <= 0) continue;
+                        const bSt = window.getComputedStyle(b);
+                        const bVis = __winMin
+                            ? (bSt && bSt.display !== 'none' && bSt.visibility !== 'hidden' && parseFloat(bSt.opacity || '1') > 0)
+                            : (rect.width > 0 && rect.height > 0);
+                        if (!bVis) continue;
                         const txt = (b.innerText || '').trim();
                         const aria = (b.getAttribute('aria-label') || '').trim();
                         if (/^Stop\\b/i.test(txt) || /^Stop\\b/i.test(aria)) {
@@ -2289,7 +2499,9 @@ def execute_build(
 
 
 FLOW_MODEL_ALIASES = {
-    "nano": "Nano Banana 2.1",
+    "nano": "Nano Banana 3",
+    "nano3": "Nano Banana 3",
+    "nano-3": "Nano Banana 3",
     "nano2.1": "Nano Banana 2.1",
     "nano-2.1": "Nano Banana 2.1",
     "nano-pro": "Nano Banana Pro",
@@ -2301,12 +2513,12 @@ FLOW_MODEL_ALIASES = {
 
 
 def execute_flow_usage(browser) -> dict:
-    """打开临时标签页读取 https://flow.google.com/ 右上角 Google Flow 独立点数与重置时间。"""
+    """打开后台临时标签页读取 https://flow.google.com/ 右上角 Google Flow 独立点数与重置时间。"""
     ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-    page = ctx.new_page()
+    page = _new_background_page(ctx, browser, bring_to_front=False)
     try:
         page.goto("https://flow.google.com/", wait_until="domcontentloaded", timeout=30000)
-        acc = page.locator('[aria-label="账号详情"], [aria-label*="Account" i]').first
+        acc = page.locator('.header-user-button, [aria-label="账号详情"], [aria-label*="Account" i]').first
         acc.wait_for(state="visible", timeout=25000)
         page.wait_for_timeout(400)
         acc.click()
@@ -2354,7 +2566,7 @@ def execute_flow_usage(browser) -> dict:
 
 def _flow_ensure_direct_mode(page) -> None:
     """确保处于 Google Flow 直出提示栏模式（显示「设置触发器」按钮），而非聊天智能体视图。"""
-    trig = page.locator('button[aria-label="设置触发器"], button[aria-label*="Settings trigger" i]').first
+    trig = page.locator('button[aria-label="设置触发器"], button[aria-label*="Settings trigger" i], button.settings-trigger-button').first
     if trig.count() > 0 and trig.is_visible():
         return
 
@@ -2372,16 +2584,17 @@ def _flow_ensure_direct_mode(page) -> None:
     # 若仍处在「智能体 / Flow Agent」开关开启状态，点击切换开关回到直出模式
     switched = page.evaluate(
         """() => {
-            const fa = document.querySelector('button[aria-label="Flow Agent"][aria-pressed="true"], button[aria-label*="智能体"][aria-pressed="true"]');
-            if (fa) {
-                fa.click();
+            const agentSw = document.querySelector('button[aria-label="Flow Agent"].checked, button[aria-label="Flow Agent"][aria-checked="true"]');
+            if (agentSw) {
+                agentSw.click();
                 return true;
             }
             for (const b of document.querySelectorAll('button')) {
                 const r = b.getBoundingClientRect();
                 if (r.width <= 0 || r.height <= 0) continue;
                 const txt = (b.innerText || '').trim();
-                if (txt === '智能体' || txt === 'Agent') {
+                const aria = (b.getAttribute('aria-label') || '').trim();
+                if (txt === '智能体' || txt === 'Agent' || (aria === 'Flow Agent' && b.classList.contains('checked'))) {
                     b.click();
                     return true;
                 }
@@ -2390,7 +2603,7 @@ def _flow_ensure_direct_mode(page) -> None:
         }"""
     )
     if switched:
-        page.wait_for_timeout(400)
+        page.wait_for_timeout(500)
     trig.wait_for(state="visible", timeout=15000)
 
 
@@ -2404,7 +2617,18 @@ def _flow_configure(
     video_mode: str,
 ) -> int | None:
     """打开「设置触发器」配置媒体类型、比例、模型、分辨率与数量（默认 x1），返回预计消耗点数。"""
-    trig = page.locator('button[aria-label="设置触发器"], button[aria-label*="Settings trigger" i]').first
+    trig = page.locator('button[aria-label="设置触发器"], button[aria-label*="Settings trigger" i], button.settings-trigger-button').first
+    # 默认图像参数（Nano Banana 2.1 + 16:9 + x1）若已在当前配置上生效，直接跳过开关设置浮层，避免动画抢焦点
+    is_video_req = media.strip().lower() == "video"
+    want_aspect = aspect or "16:9"
+    want_model_l = (FLOW_MODEL_ALIASES.get(model.strip().lower(), model.strip()) if model else "Nano Banana 2.1").lower()
+    if not is_video_req and want_aspect == "16:9" and int(count or 1) == 1 and not resolution and want_model_l == "nano banana 2.1":
+        try:
+            trig_txt = (trig.inner_text() or "").lower()
+            if "nano banana 2.1" in trig_txt and "16_9" in trig_txt and "x1" in trig_txt:
+                return 0
+        except Exception:
+            pass
     trig.click()
     page.wait_for_timeout(400)
 
@@ -2479,9 +2703,13 @@ def _flow_configure(
     backdrop = page.locator(".cdk-overlay-backdrop").first
     if backdrop.count() > 0 and backdrop.is_visible():
         backdrop.click()
+        try:
+            backdrop.wait_for(state="hidden", timeout=2500)
+        except Exception:
+            pass
     else:
         trig.click()
-    page.wait_for_timeout(300)
+    page.wait_for_timeout(350)
     return estimated
 
 
@@ -2516,8 +2744,8 @@ def _flow_download_latest(page, media_urls: list[str], download_dir: str, resolu
     out_dir.mkdir(parents=True, exist_ok=True)
     saved: list[str] = []
 
-    # 图片优先尝试卡片「更多选项 -> 下载 -> 2K/1K」，可触发 2K 高清重塑版本
-    if media == "image":
+    # 图片仅在显式指定 1K/2K 清晰度或缺少直链时才走卡片三级菜单下载；默认直接通过浏览器上下文拉取媒体 URL（提速 10x）
+    if media == "image" and (resolution or not media_urls):
         try:
             tile = page.locator(".tile-row").first
             more = tile.locator('button[aria-label="更多选项"], button[aria-label*="More" i]').first
@@ -2572,10 +2800,10 @@ def execute_flow(
     download_dir: str = "",
     async_send: bool = False,
     timeout_sec: int = 240,
-    bring_to_front: bool = True,
+    bring_to_front: bool = False,
     _return_handle: bool = False,
 ) -> dict:
-    """在 Google Flow (flow.google.com) 使用独立点数池生成图片（Nano Banana 2.1 为 0 点）或视频（Omni 1.2 Flash / Veo 3.1 - Lite）。"""
+    """在 Google Flow (flow.google.com) 使用独立点数池生成图片（Nano Banana 3 / 2.1）或视频（Omni 1.2 Flash / Veo 3.1 - Lite），默认后台静默。"""
     t0 = time.time()
     ctx = browser.contexts[0] if browser.contexts else browser.new_context()
 
@@ -2588,14 +2816,10 @@ def execute_flow(
                     page.bring_to_front()
                 break
         if page is None:
-            page = ctx.new_page()
-            if bring_to_front:
-                page.bring_to_front()
+            page = _new_background_page(ctx, browser, bring_to_front=bring_to_front)
             page.goto(project_url, wait_until="domcontentloaded", timeout=30000)
     else:
-        page = ctx.new_page()
-        if bring_to_front:
-            page.bring_to_front()
+        page = _new_background_page(ctx, browser, bring_to_front=bring_to_front)
         page.goto("https://flow.google.com/", wait_until="domcontentloaded", timeout=30000)
         new_proj = page.locator('button:has-text("新建项目"), button:has-text("New project")').first
         new_proj.wait_for(state="visible", timeout=25000)
@@ -2620,10 +2844,24 @@ def execute_flow(
     before_urls = set(_flow_collect_media_urls(page))
     box = page.locator('div.ProseMirror[aria-label="您希望创作什么？"], div.ProseMirror[role="textbox"]').first
     _human_fill(page, box, prompt)
+    if prompt and not (box.inner_text() or "").strip():
+        box.fill(prompt)
+        _human_pause(page, 250, 450)
 
-    gen_btn = page.locator('button[aria-label="开始生成"], button.generate-icon-button').first
+    gen_btn = page.locator('button[aria-label="开始生成"], button[aria-label="Start generation"], button.generate-icon-button').first
     gen_btn.wait_for(state="visible", timeout=10000)
-    gen_btn.click()
+    if _is_agentlimb_page(page) and hasattr(gen_btn, "trusted_click"):
+        gen_btn.trusted_click()
+        # 兜底检查：若首点击撞上前端焦点切换未触发生成，快速补填并补点一次
+        page.wait_for_timeout(1200)
+        try:
+            still_box = (box.inner_text() or "").strip()
+            if still_box:
+                gen_btn.trusted_click()
+        except Exception:
+            pass
+    else:
+        gen_btn.click()
 
     if async_send:
         page.wait_for_timeout(1500)
@@ -2643,15 +2881,37 @@ def execute_flow(
 
     deadline = time.time() + timeout_sec
     new_urls: list[str] = []
+    check_tick = 0
     while time.time() < deadline:
         cur_urls = _flow_collect_media_urls(page)
         new_urls = [u for u in cur_urls if u not in before_urls]
         if new_urls:
             break
+        check_tick += 1
+        if check_tick % 3 == 0:
+            try:
+                err_txt = page.evaluate(
+                    """() => {
+                        const txt = document.body ? (document.body.innerText || '') : '';
+                        if (/unusual activity|something went wrong|异常活动|出了点问题|无法生成/i.test(txt)) {
+                            const m = txt.match(/(?:We noticed some unusual activity[^\\n]*|Something went wrong[^\\n]*|[^\\n]*异常活动[^\\n]*)/i);
+                            return m ? m[0].trim() : 'Google Flow returned generation error';
+                        }
+                        return '';
+                    }"""
+                )
+                if err_txt:
+                    raise RuntimeError(f"Google Flow 生成失败: {err_txt}")
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
         page.wait_for_timeout(1000)
     else:
         raise TimeoutError(f"等待 Google Flow 生成{media}超时。")
 
+    if bring_to_front and _is_agentlimb_page(page) and download_dir:
+        page.bring_to_front()
     saved_files = (
         _flow_download_latest(page, new_urls, download_dir=download_dir, resolution=resolution, media=media)
         if download_dir
@@ -2771,6 +3031,7 @@ def execute_wave(
     poll_interval_sec: float = 1.5,
     stagger_sec: float = 3.5,
     resume: bool = False,
+    bring_to_front: bool = False,
 ) -> dict:
     """
     高速并发波次引擎：单次调用内将多个员工任务并发发射至独立标签页，
@@ -2855,7 +3116,7 @@ def execute_wave(
                     max_output=not bool(task.get("no_max_output")),
                     include_thoughts=bool(task.get("include_thoughts")),
                     title=title_str,
-                    bring_to_front=True,
+                    bring_to_front=bring_to_front,
                     _return_handle=True,
                 )
             elif site in ("gemini_task", "gemini", "gemini_chat", "task", "chat"):
@@ -2864,7 +3125,7 @@ def execute_wave(
                     browser,
                     prompt=prompt,
                     entry=eff_entry,
-                    model=model or ("hydrogen" if force_new_tab else ""),
+                    model=model or ("helium" if force_new_tab else ""),
                     tool=task.get("tool"),
                     thinking=task.get("thinking"),
                     new_tab=force_new_tab,
@@ -2874,7 +3135,7 @@ def execute_wave(
                     files=files_resolved or None,
                     code_folder=folder_resolved,
                     github_repo=github_repo,
-                    bring_to_front=True,
+                    bring_to_front=bring_to_front,
                     _return_handle=True,
                 )
             elif site == "flow":
@@ -2882,7 +3143,7 @@ def execute_wave(
                     browser,
                     prompt=prompt,
                     media=str(task.get("media") or "image"),
-                    model=model or "Nano Banana 2.1",
+                    model=model or "Nano Banana 3",
                     aspect=str(task.get("aspect") or "16:9"),
                     count=int(task.get("count") or 1),
                     resolution=str(task.get("resolution") or ""),
@@ -2891,7 +3152,7 @@ def execute_wave(
                     download_dir=download_dir_resolved,
                     async_send=True,
                     timeout_sec=int(task.get("timeout_sec") or timeout_sec),
-                    bring_to_front=True,
+                    bring_to_front=bring_to_front,
                     _return_handle=True,
                 )
             elif site == "build":
@@ -2907,6 +3168,7 @@ def execute_wave(
                     extract=bool(task.get("extract", True)),
                     async_send=bool(task.get("async_send", False)),
                     timeout_sec=int(task.get("timeout_sec") or max(timeout_sec, 300)),
+                    bring_to_front=bring_to_front,
                 )
                 execute_roster(
                     action="set",
@@ -3021,7 +3283,7 @@ def execute_wave(
                         still_pending.append(item)
                         continue
 
-                    extracted = _aistudio_extract_playground_result(page, download_dir=item["download_dir"])
+                    extracted = _aistudio_extract_playground_result(page, download_dir=item["download_dir"], bring_to_front=bring_to_front)
                     _aistudio_wait_saved_url(page, timeout_sec=5.0)
                     if item["title"]:
                         _aistudio_set_prompt_title(page, item["title"])
@@ -3105,6 +3367,8 @@ def execute_wave(
                     if not new_urls:
                         still_pending.append(item)
                         continue
+                    if bring_to_front and _is_agentlimb_page(page) and item["download_dir"]:
+                        page.bring_to_front()
                     saved_files = (
                         _flow_download_latest(
                             page,
@@ -3137,17 +3401,34 @@ def execute_wave(
                     })
 
                 else:
-                    # Gemini Web (task / chat)
-                    if page.locator("model-response").count() <= item["before_count"]:
-                        still_pending.append(item)
-                        continue
+                    # Gemini Web (task / chat)：新会话直接轮询 DOM_STATUS_EVAL_JS，兼容未渲染 model-response 标签的新版 UI
                     st = page.evaluate(DOM_STATUS_EVAL_JS)
+                    if item["before_count"] > 0 and page.locator(_GEMINI_RESPONSE_SELECTOR).count() <= item["before_count"]:
+                        if not bool(st.get("running", False)):
+                            still_pending.append(item)
+                            continue
                     running = bool(st.get("running", False))
                     text_body = st.get("text") or st.get("answer") or ""
                     if text_body != item["last_text"]:
                         item["last_text"] = text_body
                         item["last_change_at"] = time.time()
                     has_payload = bool(text_body) or bool(st.get("images") or [])
+                    if _is_agentlimb_page(page) and not running and not has_payload and not item.get("_al_nudged"):
+                        if (time.time() - item["started_at"]) >= 12.0:
+                            item["_al_nudged"] = True
+                            try:
+                                if bring_to_front:
+                                    page.bring_to_front()
+                                tb = page.locator('div[role="textbox"]').first
+                                if tb.count() > 0 and (tb.inner_text() or "").strip():
+                                    sb = page.locator(
+                                        'button[aria-label="发送"]:visible, button[aria-label="Send message"]:visible, '
+                                        'button[aria-label="Submit"]:visible, button.send-button:visible'
+                                    ).first
+                                    if sb.count() > 0 and sb.is_visible():
+                                        sb.click()
+                            except Exception:
+                                pass
                     done_now = False
                     if not running and has_payload:
                         item["stable_ticks"] += 1
@@ -3161,6 +3442,11 @@ def execute_wave(
                     if not done_now:
                         still_pending.append(item)
                         continue
+
+                    if bring_to_front and _is_agentlimb_page(page):
+                        page.bring_to_front()
+                        st = page.evaluate(DOM_STATUS_EVAL_JS)
+                        text_body = st.get("text") or st.get("answer") or text_body
 
                     final_url = st.get("url") or page.url or item["url"]
                     rec = {
@@ -3301,9 +3587,14 @@ def run_daemon(port_override: int | None = None, bind_port: int = DAEMON_PORT) -
                         files=body.get("files"),
                         code_folder=body.get("code_folder", ""),
                         github_repo=body.get("github_repo", ""),
+                        bring_to_front=bool(body.get("bring_to_front", False)),
                     )
                 elif path == "/fetch":
-                    box["result"] = execute_fetch(browser, tab_url_hint=body.get("tab_url_hint", ""))
+                    box["result"] = execute_fetch(
+                        browser,
+                        tab_url_hint=body.get("tab_url_hint", ""),
+                        bring_to_front=bool(body.get("bring_to_front", False)),
+                    )
                 elif path == "/usage":
                     box["result"] = execute_usage(browser)
                 elif path == "/playground":
@@ -3324,6 +3615,7 @@ def run_daemon(port_override: int | None = None, bind_port: int = DAEMON_PORT) -
                         include_thoughts=body.get("include_thoughts", False),
                         title=body.get("title", ""),
                         fallback_model=body.get("fallback_model", "auto"),
+                        bring_to_front=bool(body.get("bring_to_front", False)),
                     )
                 elif path == "/wave":
                     box["result"] = execute_wave(
@@ -3336,6 +3628,7 @@ def run_daemon(port_override: int | None = None, bind_port: int = DAEMON_PORT) -
                         poll_interval_sec=body.get("poll_interval_sec", 1.5),
                         stagger_sec=body.get("stagger_sec", 3.5),
                         resume=bool(body.get("resume", False)),
+                        bring_to_front=bool(body.get("bring_to_front", False)),
                     )
                 elif path == "/task-net":
                     box["result"] = execute_task_network(browser, action=body.get("action", "status"))
@@ -3360,6 +3653,7 @@ def run_daemon(port_override: int | None = None, bind_port: int = DAEMON_PORT) -
                         extract=body.get("extract", False),
                         async_send=body.get("async_send", False),
                         timeout_sec=body.get("timeout_sec", 300),
+                        bring_to_front=bool(body.get("bring_to_front", False)),
                     )
                 elif path == "/flow-usage":
                     box["result"] = execute_flow_usage(browser)
@@ -3377,6 +3671,7 @@ def run_daemon(port_override: int | None = None, bind_port: int = DAEMON_PORT) -
                         download_dir=body.get("download_dir", ""),
                         async_send=body.get("async_send", False),
                         timeout_sec=body.get("timeout_sec", 240),
+                        bring_to_front=bool(body.get("bring_to_front", False)),
                     )
                 else:
                     box["error"] = f"未知路径: {path}"
@@ -3387,38 +3682,139 @@ def run_daemon(port_override: int | None = None, bind_port: int = DAEMON_PORT) -
 
 
 def call_daemon(path: str, payload: dict, bind_port: int = DAEMON_PORT) -> dict | None:
-    """绕过代理直连本地 daemon；daemon 未运行返回 None。"""
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    req = urllib.request.Request(
-        f"http://{DAEMON_HOST}:{bind_port}{path}",
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={"Content-Type": "application/json; charset=utf-8"},
-        method="POST",
-    )
+    """绕过代理直连本地 daemon（极短 TCP 建连超时快败 + 建连后长读超时）；daemon 未运行返回 None。"""
+    import http.client
+
+    conn = http.client.HTTPConnection(DAEMON_HOST, int(bind_port), timeout=0.25)
     try:
-        with opener.open(req, timeout=payload.get("timeout_sec", 180) + 35) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"daemon 返回错误 ({e.code}): {detail}") from e
-    except urllib.error.URLError:
+        conn.connect()
+        if conn.sock is not None:
+            conn.sock.settimeout(float(payload.get("timeout_sec", 180)) + 35.0)
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        conn.request("POST", path, body=body, headers={"Content-Type": "application/json; charset=utf-8"})
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        if resp.status >= 400:
+            raise RuntimeError(f"daemon 返回错误 ({resp.status}): {raw}")
+        return json.loads(raw)
+    except (OSError, http.client.HTTPException):
         return None
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+def _can_use_channel_b_quickly(port_override: int | None = None) -> bool:
+    """快速探测本机是否存在就绪的通道 B HTTP CDP 端口或已配置的独立 AI Chrome。"""
+    if port_override is not None:
+        return True
+    pu = _import_platform_utils()
+    if pu.probe_cdp_http(pu.AI_CHROME_DEFAULT_PORT, timeout_sec=0.5):
+        return True
+    if hasattr(pu, "is_ai_chrome_configured") and pu.is_ai_chrome_configured():
+        return True
+    checked_ports: set[int] = {int(pu.AI_CHROME_DEFAULT_PORT)}
+    for active_port_file in _iter_devtools_active_port_files():
+        if not active_port_file.exists():
+            continue
+        lines = [
+            ln.strip()
+            for ln in active_port_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if ln.strip()
+        ]
+        if len(lines) >= 2 and lines[0].isdigit():
+            p_num = int(lines[0])
+            if p_num in checked_ports:
+                continue
+            checked_ports.add(p_num)
+            if pu.probe_cdp_http(p_num, timeout_sec=0.4):
+                return True
+    return False
+
+
+def _exec_browser(
+    port: int | None,
+    path: str,
+    payload: dict,
+    local_fn,
+    channel: str = "auto",
+    browser_profile: str = "",
+) -> dict:
+    """统一路由双通道：优先已配置的通道 B (daemon/CDP)，若未配置或指定 --channel a 则自动直连 AgentLimb HTTP Bridge。"""
+    ch = (channel or os.environ.get("GEMINI_WEB_CHANNEL") or "auto").strip().lower()
+    if ch not in ("auto", "a", "b"):
+        raise ValueError(f"不支持的 --channel 参数: {channel}（仅支持 auto | a | b）")
+    b_prof = (browser_profile or os.environ.get("GEMINI_WEB_AGENTLIMB_BROWSER") or "").strip()
+
+    if port is not None:
+        ch = "b"
+
+    def _run_via_agentlimb(bridge_port: int | None = None, bridge_info: dict | None = None) -> dict:
+        ab = _import_agentlimb_bridge()
+        try:
+            browser = ab.connect_agentlimb_bridge(
+                browser_profile=b_prof,
+                port_override=bridge_port,
+                bridge_info=bridge_info,
+            )
+        except TypeError:
+            browser = ab.connect_agentlimb_bridge(browser_profile=b_prof, port_override=bridge_port)
+        res_a = local_fn(browser)
+        if isinstance(res_a, dict):
+            res_a.setdefault("channel", "A_agentlimb_bridge")
+        return res_a
+
+    def _run_via_cdp(skip_daemon: bool = False) -> dict:
+        if not skip_daemon:
+            res_d = call_daemon(path, payload)
+            if res_d is not None:
+                if isinstance(res_d, dict):
+                    res_d.setdefault("channel", "B_cdp")
+                return res_d
+        ws_url = get_cdp_ws_url(port)
+        with _get_sync_playwright()() as p:
+            browser = p.chromium.connect_over_cdp(ws_url, timeout=5000)
+            res_b = local_fn(browser)
+            if isinstance(res_b, dict):
+                res_b.setdefault("channel", "B_cdp")
+            return res_b
+
+    if ch == "a":
+        return _run_via_agentlimb()
+    if ch == "b":
+        return _run_via_cdp()
+
+    # auto 模式：常驻 daemon > 已配置/就绪通道 B CDP > 已授权的 AgentLimb /api/tool Bridge > CDP 报错提示
+    res_d = call_daemon(path, payload)
+    if res_d is not None:
+        if isinstance(res_d, dict):
+            res_d.setdefault("channel", "B_cdp")
+        return res_d
+
+    if _can_use_channel_b_quickly(port):
+        return _run_via_cdp(skip_daemon=True)
+
+    ab = _import_agentlimb_bridge()
+    bridge_info = ab.discover_agentlimb_bridge(check_api_tool=True)
+    if bridge_info.get("running") and bridge_info.get("authorized") and bridge_info.get("api_tool_supported"):
+        return _run_via_agentlimb(bridge_port=bridge_info.get("port"), bridge_info=bridge_info)
+
+    return _run_via_cdp(skip_daemon=True)
 
 
 def _exec_cdp(port: int | None, path: str, payload: dict, local_fn) -> dict:
-    """优先转发给本地常驻 daemon；未运行则直连 CDP 执行（超时 5000ms 快速失败）。"""
-    res = call_daemon(path, payload)
-    if res is not None:
-        return res
-    ws_url = get_cdp_ws_url(port)
-    with _get_sync_playwright()() as p:
-        browser = p.chromium.connect_over_cdp(ws_url, timeout=5000)
-        return local_fn(browser)
+    """向后兼容别名：委托 `_exec_browser` 路由。"""
+    return _exec_browser(port, path, payload, local_fn)
 
 
 def _default_downloads_dir() -> Path:
-    """跨平台定位用户默认下载目录。"""
-    return Path.home() / "Downloads"
+    """跨平台定位用户默认下载目录（兼容中文 Linux ~/下载）。"""
+    try:
+        return _import_platform_utils().get_downloads_dir()
+    except Exception:
+        return Path.home() / "Downloads"
 
 
 def _safe_rel_dest(base_dir: Path, rel_path: str) -> Path:
@@ -3955,14 +4351,25 @@ def _print_result(
         return
     if res.get("entry") == "doctor":
         cdp = res.get("cdp") or {}
+        ab = res.get("agentlimb_bridge") or {}
         tn = res.get("task_network") or {}
         tn_str = "on" if tn.get("network_enabled") else ("off" if tn.get("status") == "ok" else tn.get("status", "unknown"))
         us = res.get("usage") or {}
         fl = res.get("flow_usage") or {}
         cur_pct = (us.get("current_usage") or {}).get("used_pct")
+        if ab.get("running") and ab.get("authorized") and ab.get("api_tool_supported"):
+            ab_tag = f"ready:{ab.get('port')}"
+        elif ab.get("running") and ab.get("api_tool_supported"):
+            ab_tag = f"unauth:{ab.get('port')}"
+        elif ab.get("running"):
+            ab_tag = f"mcp_only:{ab.get('port')}"
+        else:
+            ab_tag = "off"
         parts = [
             f"ok | doctor | prefer={cdp.get('recommended_channel', '?')}",
+            f"active={res.get('active_channel') or '-'}",
             f"cdp={cdp.get('cdp_mode', '?')}:{cdp.get('cdp_port') or '-'}",
+            f"bridge={ab_tag}",
             f"task_net={tn_str}",
         ]
         if cur_pct is not None:
@@ -3993,6 +4400,9 @@ def _print_result(
         print(_format_compact_usage(res))
         return
     meta_parts: list[str] = [str(res.get("status") or "ok")]
+    if res.get("channel"):
+        ch_short = "A_bridge" if str(res["channel"]).startswith("A_") else "B_cdp"
+        meta_parts.append(f"ch={ch_short}")
     if res.get("model"):
         meta_parts.append(f"model={_short_model_name(str(res['model']))}")
     rs = res.get("run_settings") or {}
@@ -4040,8 +4450,19 @@ def _add_json_flag(p) -> None:
     p.add_argument("--json", dest="as_json", action="store_true", help="输出完整 JSON（默认直接输出极简行协议以省 Token）")
 
 
+def _add_channel_flags(p) -> None:
+    p.add_argument(
+        "--channel",
+        choices=["auto", "a", "b"],
+        default="auto",
+        help="执行通道: auto(默认优先通道 B，未配置时自动走 AgentLimb Bridge) | a(强制走 AgentLimb Bridge) | b(强制走 CDP)",
+    )
+    p.add_argument("--browser-profile", default="", help="多 Chrome 配置文件连接 AgentLimb 时指定目标 Profile ID/标签")
+    p.add_argument("--foreground", action="store_true", help="显式将目标标签页切到前台（默认纯后台静默运行，不弹标签栏、不抢焦点）")
+
+
 def _doctor_probe_browser(browser, skip_flow: bool = False) -> dict:
-    """在已连接的 CDP browser 实例上只读巡检 Gemini 用量、Flow 点数与 gemini-spark 云主机联网状态。"""
+    """在已连接的 browser 实例上只读巡检 Gemini 用量、Flow 点数与 gemini-spark 云主机联网状态。"""
     report: dict = {}
     for key, fn in (
         ("usage", lambda: execute_usage(browser)),
@@ -4055,44 +4476,125 @@ def _doctor_probe_browser(browser, skip_flow: bool = False) -> dict:
     return report
 
 
-def execute_doctor(port_override: int | None = None, skip_flow: bool = False) -> dict:
-    """轻量环境体检：检测 CDP 与 AgentLimb 通道状态；若通道 B 就绪，一并巡检额度与 gemini-spark 联网开关。"""
+def execute_doctor(
+    port_override: int | None = None,
+    skip_flow: bool = False,
+    channel: str = "auto",
+    browser_profile: str = "",
+) -> dict:
+    """轻量环境体检：检测 CDP 与 AgentLimb Bridge 状态；任一高速通道就绪即一并巡检额度与 gemini-spark 联网开关。"""
     t0 = time.time()
     cdp_info: dict = {}
     agentlimb_info: dict = {}
+    bridge_info: dict = {}
     try:
         import setup_skill
         cdp_info = setup_skill.detect_chrome_cdp()
         if hasattr(setup_skill, "detect_agentlimb_mcp"):
             agentlimb_info = setup_skill.detect_agentlimb_mcp()
+        if hasattr(setup_skill, "detect_agentlimb_bridge"):
+            bridge_info = setup_skill.detect_agentlimb_bridge(check_api_tool=True)
     except Exception as exc:
         cdp_info = {"error": str(exc)}
 
+    if not bridge_info:
+        try:
+            bridge_info = _import_agentlimb_bridge().discover_agentlimb_bridge(check_api_tool=True)
+        except Exception:
+            bridge_info = {}
+
     cdp_ready = bool(cdp_info.get("cdp_http_ready"))
     al_ready = bool(agentlimb_info.get("configured"))
+    bridge_ready = bool(bridge_info.get("running") and bridge_info.get("authorized") and bridge_info.get("api_tool_supported"))
     ai_cfg = bool(cdp_info.get("ai_chrome_configured"))
-    recommended_channel = "B" if cdp_ready else ("B_autostart" if ai_cfg else ("A" if al_ready else "setup"))
+    recommended_channel = "B" if cdp_ready else ("B_autostart" if ai_cfg else ("A_bridge" if bridge_ready else ("A" if al_ready else "setup")))
+
+    eff_ch = (channel or os.environ.get("GEMINI_WEB_CHANNEL") or "auto").strip().lower()
+    if port_override is not None:
+        eff_ch = "b"
+    b_prof = (browser_profile or os.environ.get("GEMINI_WEB_AGENTLIMB_BROWSER") or "").strip()
 
     browser_report: dict = {}
+    active_channel = "none"
     try:
-        res = call_daemon("/doctor", {"skip_flow": skip_flow})
-        if res is not None:
+        if eff_ch == "a":
+            ab = _import_agentlimb_bridge()
+            al_browser = ab.connect_agentlimb_bridge(browser_profile=b_prof, bridge_info=bridge_info)
+            bridge_info = dict(al_browser.bridge_info or bridge_info)
+            browser_report = _doctor_probe_browser(al_browser, skip_flow=skip_flow)
+            active_channel = "A_agentlimb_bridge"
+        elif eff_ch == "b" or cdp_ready:
+            res = call_daemon("/doctor", {"skip_flow": skip_flow})
+            if res is not None:
+                browser_report = res
+                active_channel = "B_cdp"
+            elif cdp_ready or eff_ch == "b":
+                ws_url = get_cdp_ws_url(port_override)
+                with _get_sync_playwright()() as p:
+                    browser = p.chromium.connect_over_cdp(ws_url, timeout=5000)
+                    browser_report = _doctor_probe_browser(browser, skip_flow=skip_flow)
+                active_channel = "B_cdp"
+            else:
+                browser_report = {"status": "cdp_unavailable", "note": "当前无就绪 HTTP CDP 端口"}
+        elif bridge_ready and not ai_cfg:
+            ab = _import_agentlimb_bridge()
+            al_browser = ab.connect_agentlimb_bridge(browser_profile=b_prof, port_override=bridge_info.get("port"), bridge_info=bridge_info)
+            bridge_info = dict(al_browser.bridge_info or bridge_info)
+            browser_report = _doctor_probe_browser(al_browser, skip_flow=skip_flow)
+            active_channel = "A_agentlimb_bridge"
+        elif res := call_daemon("/doctor", {"skip_flow": skip_flow}):
             browser_report = res
-        elif cdp_ready:
-            ws_url = get_cdp_ws_url(port_override)
-            with _get_sync_playwright()() as p:
-                browser = p.chromium.connect_over_cdp(ws_url, timeout=5000)
-                browser_report = _doctor_probe_browser(browser, skip_flow=skip_flow)
+            active_channel = "B_cdp"
+        elif bridge_ready:
+            ab = _import_agentlimb_bridge()
+            al_browser = ab.connect_agentlimb_bridge(browser_profile=b_prof, port_override=bridge_info.get("port"), bridge_info=bridge_info)
+            bridge_info = dict(al_browser.bridge_info or bridge_info)
+            browser_report = _doctor_probe_browser(al_browser, skip_flow=skip_flow)
+            active_channel = "A_agentlimb_bridge"
         else:
-            browser_report = {"status": "cdp_unavailable", "note": "当前无就绪 HTTP CDP 端口"}
+            browser_report = {"status": "cdp_unavailable", "note": "当前无就绪 HTTP CDP 端口或可用的 AgentLimb Bridge"}
     except Exception as exc:
-        browser_report = {"status": "cdp_unavailable", "note": str(exc)}
+        browser_report = {"status": "probe_unavailable", "note": str(exc)}
+
+    if active_channel == "B_cdp" and not cdp_ready:
+        try:
+            import setup_skill
+            refreshed_cdp = setup_skill.detect_chrome_cdp()
+            if refreshed_cdp.get("cdp_http_ready"):
+                cdp_info = refreshed_cdp
+                cdp_ready = True
+                recommended_channel = "B"
+        except Exception:
+            pass
+
+    def _is_channel_conn_error(err_msg: str) -> bool:
+        low = (err_msg or "").lower()
+        return any(
+            k in low
+            for k in (
+                "no current window",
+                "没有打开的浏览器窗口",
+                "not authorized",
+                "尚未授权",
+                "扩展",
+                "tabs cannot be edited",
+                "dragging a tab",
+            )
+        )
 
     hints: list[str] = []
-    if browser_report.get("status") == "cdp_unavailable" and "playwright" in str(browser_report.get("note") or "").lower():
-        hints.append("当前 Python 环境缺少 playwright，请改用 .venv Python（参见 setup_skill.py --auto 输出的 py= 路径）执行通道 B 命令。")
-    if recommended_channel == "A":
-        hints.append("当前走免重登通道 A (AgentLimb MCP)；如需单命令 wave 并发提速，可经同意运行 setup_skill.py --setup-ai-chrome --launch-ai-chrome 开启通道 B。")
+    if browser_report.get("status") in ("cdp_unavailable", "probe_unavailable") and "playwright" in str(browser_report.get("note") or "").lower():
+        hints.append("当前 Python 环境缺少 playwright，请改用 .venv Python（参见 setup_skill.py --auto 输出的 py= 路径）执行通道 B 命令，或使用 --channel a 免重登直连 AgentLimb。")
+    if recommended_channel == "A_bridge":
+        hints.append(
+            f"AgentLimb HTTP Bridge (port={bridge_info.get('port')}) 已直连就绪：ask/playground/flow/wave 均可直接单命令执行！"
+            "如还需更大并发吞吐，也可经同意配置独立 AI Chrome 通道 B。"
+        )
+    elif recommended_channel == "A":
+        if bridge_info.get("running") and not bridge_info.get("api_tool_supported"):
+            hints.append(f"AgentLimb Bridge (port={bridge_info.get('port')}) 未暴露 /api/tool，请优先使用 MCP `browser_batch` 或配置通道 B。")
+        else:
+            hints.append("当前走免重登通道 A (AgentLimb MCP)；如需单命令 wave 并发提速，可经同意运行 setup_skill.py --setup-ai-chrome --launch-ai-chrome 开启通道 B。")
     elif recommended_channel == "setup":
         hints.append("未检测到可用通道 A/B，建议配置 AgentLimb MCP 或启用独立 AI Chrome。")
     tn = browser_report.get("task_network") or {}
@@ -4102,24 +4604,38 @@ def execute_doctor(port_override: int | None = None, skip_flow: bool = False) ->
         hints.append("提示: 可在日常 Chrome 打开 https://gemini.google.com/gemini-spark 开启“允许远程计算机访问网络”，让 Task 拥有联网云 Linux 能力（注意禁传密钥/隐私）。")
 
     us = browser_report.get("usage") or {}
-    cur_pct = (us.get("current_usage") or {}).get("used_pct")
-    wk_pct = (us.get("weekly_usage") or {}).get("used_pct")
-    if us.get("status") == "error":
-        hints.append("提示: 检测到网页额度页未成功加载（若刚新建隔离 Profile，请先在该浏览器窗口登录一次 Google 账号）；也可改用其他已登录通道或本地额度。")
-    elif (cur_pct is not None and float(cur_pct) >= 90) or (wk_pct is not None and float(wk_pct) >= 95):
-        hints.append(_cross_channel_fallback_hint("gemini"))
     fl = browser_report.get("flow_usage") or {}
-    if fl.get("status") == "error" or (fl.get("credits") is not None and int(fl["credits"]) <= 0):
-        hints.append(_cross_channel_fallback_hint("flow"))
+    conn_errors = [
+        str(part.get("error") or "")
+        for part in (us, tn, fl)
+        if part.get("status") == "error" and _is_channel_conn_error(str(part.get("error") or ""))
+    ]
+    if conn_errors:
+        hints.append(
+            "提示: 当前 AgentLimb 所连 Chrome Profile 暂无可用浏览器窗口或扩展未就绪，"
+            "请在日常 Chrome 打开至少一个窗口，或通过 `--browser-profile <ProfileID>` 指定已开窗的 Profile 后重试。"
+        )
+    else:
+        cur_pct = (us.get("current_usage") or {}).get("used_pct")
+        wk_pct = (us.get("weekly_usage") or {}).get("used_pct")
+        if us.get("status") == "error":
+            hints.append("提示: 检测到网页额度页未成功加载（若刚新建隔离 Profile，请先在该浏览器窗口登录一次 Google 账号）；也可改用其他已登录通道或本地额度。")
+        elif (cur_pct is not None and float(cur_pct) >= 90) or (wk_pct is not None and float(wk_pct) >= 95):
+            hints.append(_cross_channel_fallback_hint("gemini"))
+        if fl.get("status") == "error" or (fl.get("credits") is not None and int(fl["credits"]) <= 0):
+            hints.append(_cross_channel_fallback_hint("flow"))
 
     return {
         "status": "ok",
+        "version": SKILL_VERSION,
         "entry": "doctor",
+        "active_channel": active_channel,
         "cdp": {
             "cdp_mode": cdp_info.get("cdp_mode"),
             "cdp_port": cdp_info.get("cdp_port"),
             "recommended_channel": recommended_channel,
         },
+        "agentlimb_bridge": bridge_info,
         **browser_report,
         "hints": hints,
         "elapsed_sec": round(time.time() - t0, 2),
@@ -4224,14 +4740,27 @@ def _mcp_tools_manifest() -> list[dict]:
     ]
 
 
-def _handle_mcp_tool_call(name: str, args: dict, port_override: int | None = None) -> dict:
-    """执行单个 MCP 工具调用并返回结果字典。"""
+def _handle_mcp_tool_call(
+    name: str,
+    args: dict,
+    port_override: int | None = None,
+    channel: str = "auto",
+    browser_profile: str = "",
+) -> dict:
+    """执行单个 MCP 工具调用并返回结果字典（支持 CDP 与 AgentLimb Bridge 自动双通道）。"""
     a = args or {}
+    eff_ch = str(a.get("channel") or channel or "auto")
+    eff_prof = str(a.get("browser_profile") or browser_profile or "")
     if name == "web_doctor":
-        return execute_doctor(port_override=port_override, skip_flow=bool(a.get("skip_flow", False)))
+        return execute_doctor(
+            port_override=port_override,
+            skip_flow=bool(a.get("skip_flow", False)),
+            channel=eff_ch,
+            browser_profile=eff_prof,
+        )
     if name == "task_network":
         act = str(a.get("action") or "status")
-        return _exec_cdp(port_override, "/task-net", {"action": act}, lambda b: execute_task_network(b, action=act))
+        return _exec_browser(port_override, "/task-net", {"action": act}, lambda b: execute_task_network(b, action=act), channel=eff_ch, browser_profile=eff_prof)
     if name == "roster_manage":
         return execute_roster(
             action=str(a.get("action") or "list"),
@@ -4240,7 +4769,7 @@ def _handle_mcp_tool_call(name: str, args: dict, port_override: int | None = Non
             min_roles=int(a.get("min_roles") or 2),
         )
     if name == "gemini_ask":
-        return _exec_cdp(
+        return _exec_browser(
             port_override,
             "/ask",
             {
@@ -4262,14 +4791,16 @@ def _handle_mcp_tool_call(name: str, args: dict, port_override: int | None = Non
                 code_folder=str(a.get("folder") or ""),
                 github_repo=str(a.get("github") or ""),
             ),
+            channel=eff_ch,
+            browser_profile=eff_prof,
         )
     if name == "aistudio_playground":
-        return _exec_cdp(
+        return _exec_browser(
             port_override,
             "/playground",
             {
                 "prompt": a["prompt"],
-                "model": a.get("model", "hydrogen"),
+                "model": a.get("model", "helium"),
                 "new_tab": True,
                 "thinking_level": a.get("thinking_level", "high"),
                 "title": a.get("title", ""),
@@ -4279,16 +4810,18 @@ def _handle_mcp_tool_call(name: str, args: dict, port_override: int | None = Non
             lambda b: execute_playground(
                 b,
                 prompt=a["prompt"],
-                model=str(a.get("model") or "hydrogen"),
+                model=str(a.get("model") or "helium"),
                 new_tab=True,
                 thinking_level=str(a.get("thinking_level") or "high"),
                 title=str(a.get("title") or ""),
                 fallback_model=str(a.get("fallback_model") or "auto"),
                 timeout_sec=int(a.get("timeout") or 180),
             ),
+            channel=eff_ch,
+            browser_profile=eff_prof,
         )
     if name == "flow_generate":
-        return _exec_cdp(
+        return _exec_browser(
             port_override,
             "/flow",
             {
@@ -4304,6 +4837,8 @@ def _handle_mcp_tool_call(name: str, args: dict, port_override: int | None = Non
                 aspect=str(a.get("aspect") or "16:9"),
                 download_dir=str(a.get("download_dir") or ""),
             ),
+            channel=eff_ch,
+            browser_profile=eff_prof,
         )
     if name == "web_wave":
         spec_path = Path(str(a["spec"])).expanduser().resolve()
@@ -4312,7 +4847,7 @@ def _handle_mcp_tool_call(name: str, args: dict, port_override: int | None = Non
         proj = str(raw_spec.get("project") or "") if isinstance(raw_spec, dict) else ""
         pdir = str(Path(str(a.get("project_dir") or ".")).expanduser().resolve())
         rfile = str(Path(str(a.get("roster_file") or ".web-team.json")).expanduser().resolve())
-        return _exec_cdp(
+        return _exec_browser(
             port_override,
             "/wave",
             {
@@ -4332,6 +4867,8 @@ def _handle_mcp_tool_call(name: str, args: dict, port_override: int | None = Non
                 resume=bool(a.get("resume", False)),
                 stagger_sec=float(a.get("stagger") or 3.5),
             ),
+            channel=eff_ch,
+            browser_profile=eff_prof,
         )
     raise ValueError(f"未知 MCP 工具: {name}")
 
@@ -4372,7 +4909,7 @@ def _write_mcp_message(stdout_buf, payload: dict, framing: str) -> None:
     stdout_buf.flush()
 
 
-def run_mcp_server(port_override: int | None = None) -> None:
+def run_mcp_server(port_override: int | None = None, channel: str = "auto", browser_profile: str = "") -> None:
     """零第三方依赖的轻量原生 stdio MCP Server（兼容 Antigravity / Claude / Cursor）。"""
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
@@ -4392,7 +4929,7 @@ def run_mcp_server(port_override: int | None = None) -> None:
             result = {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "gemini-web-agent", "version": "1.2.0"},
+                "serverInfo": {"name": "gemini-web-agent", "version": SKILL_VERSION},
             }
             _write_mcp_message(stdout_buf, {"jsonrpc": "2.0", "id": req_id, "result": result}, framing)
         elif method == "ping":
@@ -4403,7 +4940,13 @@ def run_mcp_server(port_override: int | None = None) -> None:
             t_name = str(params.get("name") or "")
             t_args = params.get("arguments") or {}
             try:
-                res = _handle_mcp_tool_call(t_name, t_args, port_override=port_override)
+                res = _handle_mcp_tool_call(
+                    t_name,
+                    t_args,
+                    port_override=port_override,
+                    channel=channel,
+                    browser_profile=browser_profile,
+                )
                 out = {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False, indent=2)}], "isError": False}
             except Exception as exc:
                 out = {"content": [{"type": "text", "text": f"ERROR: {exc}"}], "isError": True}
@@ -4415,6 +4958,7 @@ def run_mcp_server(port_override: int | None = None) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="外部 Chrome Gemini / AI Studio / Google Flow 高速调度工具（CDP 优先引擎）")
+    parser.add_argument("-V", "--version", action="version", version=f"gemini-web-agent {SKILL_VERSION}")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_daemon = sub.add_parser("daemon", help="启动常驻 CDP 桥接服务（默认优先连接专用 AI Chrome 9229）")
@@ -4430,13 +4974,14 @@ def main() -> None:
     p_wave.add_argument("--stagger", type=float, default=3.5, help="各 Tab 错峰派单间隔秒数（默认 3.5，防过快点击触发风控）")
     p_wave.add_argument("--resume", action="store_true", help="断点续传：跳过 .web-team.json 中已完成且产物非空的角色，只重试未完成项")
     _add_json_flag(p_wave)
+    _add_channel_flags(p_wave)
     p_wave.add_argument("--port", type=int, default=None)
 
     p_ask = sub.add_parser("ask", help="在 gemini.google.com 发起异步任务或对话（默认 task 模式，支持文件夹/GitHub 导入）")
     p_ask.add_argument("--prompt", "-p", default="", help="提问或任务描述")
     p_ask.add_argument("--prompt-file", default="", help="从本地文件读取长 Prompt（避免命令行转义）")
     p_ask.add_argument("--entry", choices=["", "chat", "task"], default="", help="入口: task(默认) | chat(对话；传 --tool/--thinking 时自动切 chat)")
-    p_ask.add_argument("--model", "-m", default="", help="模型: hydrogen(新会话默认) | neon | carbon | auto（复用会话不传则保持原模型）")
+    p_ask.add_argument("--model", "-m", default="", help="模型: helium(新会话默认) | neon | hydrogen(旧别名) | carbon | auto（复用会话不传则保持原模型）")
     p_ask.add_argument("--tool", "-t", default=None, help="对话模式工具: Deep Research | Canvas | 制作图片 | 制作视频 | 制作音乐")
     p_ask.add_argument("--thinking", default=None, help="思考等级: 低 | 中 | 高")
     p_ask.add_argument("--file", dest="files", action="append", default=[], help="无弹窗上传本地附件（可多次传入）")
@@ -4453,6 +4998,7 @@ def main() -> None:
     p_ask.add_argument("--unpack-json-dir", default="", help="自动从回答中提取 {相对路径: 内容} JSON 并解包落盘")
     p_ask.add_argument("--raw", action="store_true", help="仅输出纯文本回答")
     _add_json_flag(p_ask)
+    _add_channel_flags(p_ask)
     p_ask.add_argument("--port", type=int, default=None)
 
     p_fetch = sub.add_parser("fetch", help="检查并回收 gemini.google.com 异步任务或已有会话的最新结果")
@@ -4460,11 +5006,13 @@ def main() -> None:
     p_fetch.add_argument("--out-file", default="", help="将正文直接写入本地文件，stdout 仅返回极简回执")
     p_fetch.add_argument("--raw", action="store_true", help="仅输出纯文本回答")
     _add_json_flag(p_fetch)
+    _add_channel_flags(p_fetch)
     p_fetch.add_argument("--port", type=int, default=None)
 
     p_usage = sub.add_parser("usage", help="检测网页端 https://gemini.google.com/usage 用量限额")
     p_usage.add_argument("--include-flow", action="store_true", help="同时检测 Google Flow 独立点数余额")
     _add_json_flag(p_usage)
+    _add_channel_flags(p_usage)
     p_usage.add_argument("--port", type=int, default=None)
 
     p_pg = sub.add_parser("playground", help="在 AI Studio Playground (对话/生图/生视频/Lyria音乐/TTS配音/Research) 运行")
@@ -4474,7 +5022,7 @@ def main() -> None:
         "--model",
         "-m",
         default="",
-        help="模型别名或ID: hydrogen(新会话默认) | neon | argon | nano2.1 | omni1.2 | lyria | tts | research 等（复用不传则保持原模型）",
+        help="模型别名或ID: helium(新会话默认) | neon | hydrogen | decision | nano3 | nano2.1 | omni1.2 | lyria(lyria-4) | tts | transcribe | research 等（复用不传则保持原模型）",
     )
     p_pg.add_argument("--title", default="", help="设置 AI Studio 会话标题（同步至 Google Drive 便于下游 Gemini Task 直接拉取）")
     p_pg.add_argument("--fallback-model", default="auto", help="遇 503 高负载拥堵时的备选模型退避降级（auto | none | 模型别名）")
@@ -4500,6 +5048,7 @@ def main() -> None:
     p_pg.add_argument("--timeout", type=int, default=180, help="同步等待超时秒数")
     p_pg.add_argument("--raw", action="store_true", help="仅输出纯文本回答")
     _add_json_flag(p_pg)
+    _add_channel_flags(p_pg)
     p_pg.add_argument("--port", type=int, default=None)
 
     p_attach = sub.add_parser("attach", help="仅将本地文件无弹窗挂载到已打开的 AI Studio / Gemini 对话标签页")
@@ -4507,29 +5056,32 @@ def main() -> None:
     p_attach.add_argument("--site", choices=["auto", "aistudio", "gemini"], default="auto", help="目标站点（默认自动识别）")
     p_attach.add_argument("--tab-hint", default="", help="目标会话 URL 或片段")
     _add_json_flag(p_attach)
+    _add_channel_flags(p_attach)
     p_attach.add_argument("--port", type=int, default=None)
 
     p_build = sub.add_parser("build", help="在 AI Studio Build 创建/迭代全套整站工程并下载 ZIP（简单任务请优先用 ask --entry task）")
     p_build.add_argument("--prompt", "-p", default="", help="整套应用需求或修改指令（可省略以仅导出已有项目）")
     p_build.add_argument("--app-url", default="", help="已有 AI Studio Build 应用 URL（用于迭代或直接导出 ZIP）")
     p_build.add_argument("--mode", default="max", choices=["", "default", "plan", "max"], help="Build 模式: max(默认最高可用) | plan | default")
-    p_build.add_argument("--model", "-m", default="neon", help="聊天模型: neon(默认最新非Paid最强) | argon | hydrogen")
+    p_build.add_argument("--model", "-m", default="neon", help="聊天模型: neon(默认最新非Paid最强) | helium | hydrogen")
     p_build.add_argument("--framework", default="", help="目标框架: React | Next.js | Angular | XR Blocks | Android")
     p_build.add_argument("--download-dir", default="", help="下载项目 ZIP 的本地目录")
     p_build.add_argument("--extract", action="store_true", help="下载 ZIP 后自动解压到同名目录")
     p_build.add_argument("--async-send", action="store_true", help="提交构建指令拿到项目 URL 后立即返回")
     p_build.add_argument("--timeout", type=int, default=300, help="等待构建完成超时秒数")
     _add_json_flag(p_build)
+    _add_channel_flags(p_build)
     p_build.add_argument("--port", type=int, default=None)
 
     p_fusage = sub.add_parser("flow-usage", help="检测 Google Flow (flow.google.com) 独立点数余额与重置时间")
     _add_json_flag(p_fusage)
+    _add_channel_flags(p_fusage)
     p_fusage.add_argument("--port", type=int, default=None)
 
     p_flow = sub.add_parser("flow", help="在 Google Flow (flow.google.com) 生成图片或视频（首选入口）")
     p_flow.add_argument("--prompt", "-p", required=True, help="生图或生视频提示词")
     p_flow.add_argument("--media", choices=["image", "video"], default="image", help="媒体类型: image(生图) | video(生视频)")
-    p_flow.add_argument("--model", "-m", default="", help="模型: Nano Banana 2.1 | Nano Banana Pro | Omni 1.2 Flash | Veo 3.1 - Lite 等")
+    p_flow.add_argument("--model", "-m", default="", help="模型: Nano Banana 3 | Nano Banana 2.1 | Nano Banana Pro | Omni 1.2 Flash | Veo 3.1 - Lite 等")
     p_flow.add_argument("--aspect", default="16:9", choices=["16:9", "4:3", "1:1", "3:4", "9:16"], help="画幅比例")
     p_flow.add_argument("--count", type=int, default=1, choices=[1, 2, 3, 4], help="生成数量（默认 1，节省点数）")
     p_flow.add_argument("--resolution", default="", help="视频分辨率 (360p|720p) 或图片下载清晰度 (1K|2K)")
@@ -4541,6 +5093,7 @@ def main() -> None:
     p_flow.add_argument("--async-send", action="store_true", help="提交后立即返回 project_url")
     p_flow.add_argument("--timeout", type=int, default=240, help="同步等待生成超时秒数")
     _add_json_flag(p_flow)
+    _add_channel_flags(p_flow)
     p_flow.add_argument("--port", type=int, default=None)
 
     p_harvest = sub.add_parser("harvest", help="从 Chrome 下载目录收割网页导出文件并可选解包 JSON Blob 到目标目录")
@@ -4583,33 +5136,43 @@ def main() -> None:
     p_tnet = sub.add_parser("task-net", help="检查或开关 gemini.google.com/gemini-spark 远程计算机网络访问权限（云 Linux 主机）")
     p_tnet.add_argument("action", nargs="?", choices=["status", "enable", "disable"], default="status", help="操作: status(默认) | enable | disable")
     _add_json_flag(p_tnet)
+    _add_channel_flags(p_tnet)
     p_tnet.add_argument("--port", type=int, default=None)
 
     p_doc = sub.add_parser("doctor", help="轻量全局体检：巡检通道状态、Gemini/Flow 额度与 gemini-spark 联网开关")
     p_doc.add_argument("--skip-flow", action="store_true", help="跳过 Flow 点数页面探测以加快速度")
     _add_json_flag(p_doc)
+    _add_channel_flags(p_doc)
     p_doc.add_argument("--port", type=int, default=None)
 
     p_mcp = sub.add_parser("mcp", help="启动零外部依赖原生 stdio MCP Server（兼容 Antigravity/Claude/Cursor）")
+    _add_channel_flags(p_mcp)
     p_mcp.add_argument("--port", type=int, default=None)
 
     args = parser.parse_args()
 
     if args.cmd == "mcp":
-        run_mcp_server(port_override=args.port)
+        run_mcp_server(port_override=args.port, channel=args.channel, browser_profile=args.browser_profile)
         return
 
     if args.cmd == "doctor":
-        res = execute_doctor(port_override=args.port, skip_flow=args.skip_flow)
+        res = execute_doctor(
+            port_override=args.port,
+            skip_flow=args.skip_flow,
+            channel=args.channel,
+            browser_profile=args.browser_profile,
+        )
         _print_result(res, False, as_json=args.as_json)
         return
 
     if args.cmd == "task-net":
-        res = _exec_cdp(
+        res = _exec_browser(
             args.port,
             "/task-net",
             {"action": args.action},
             lambda b: execute_task_network(b, action=args.action),
+            channel=args.channel,
+            browser_profile=args.browser_profile,
         )
         _print_result(res, False, as_json=args.as_json)
         return
@@ -4641,8 +5204,9 @@ def main() -> None:
             "poll_interval_sec": args.poll_interval,
             "stagger_sec": args.stagger,
             "resume": args.resume,
+            "bring_to_front": bool(args.foreground),
         }
-        res = _exec_cdp(
+        res = _exec_browser(
             args.port,
             "/wave",
             payload,
@@ -4656,7 +5220,10 @@ def main() -> None:
                 poll_interval_sec=args.poll_interval,
                 stagger_sec=args.stagger,
                 resume=args.resume,
+                bring_to_front=bool(args.foreground),
             ),
+            channel=args.channel,
+            browser_profile=args.browser_profile,
         )
         _print_result(res, False, as_json=args.as_json)
         if res.get("succeeded", 0) == 0 and res.get("total", 0) > 0:
@@ -4738,8 +5305,9 @@ def main() -> None:
             "files": args.files,
             "code_folder": args.folder,
             "github_repo": args.github,
+            "bring_to_front": bool(args.foreground),
         }
-        res = _exec_cdp(
+        res = _exec_browser(
             args.port,
             "/ask",
             payload,
@@ -4757,7 +5325,10 @@ def main() -> None:
                 files=args.files,
                 code_folder=args.folder,
                 github_repo=args.github,
+                bring_to_front=bool(args.foreground),
             ),
+            channel=args.channel,
+            browser_profile=args.browser_profile,
         )
         if args.role:
             execute_roster(
@@ -4777,11 +5348,13 @@ def main() -> None:
         return
 
     if args.cmd == "fetch":
-        res = _exec_cdp(
+        res = _exec_browser(
             args.port,
             "/fetch",
-            {"tab_url_hint": args.tab_hint},
-            lambda b: execute_fetch(b, tab_url_hint=args.tab_hint),
+            {"tab_url_hint": args.tab_hint, "bring_to_front": bool(args.foreground)},
+            lambda b: execute_fetch(b, tab_url_hint=args.tab_hint, bring_to_front=bool(args.foreground)),
+            channel=args.channel,
+            browser_profile=args.browser_profile,
         )
         res = _write_text_output(res, args.out_file)
         _print_result(res, args.raw, ("answer",), as_json=args.as_json)
@@ -4789,22 +5362,46 @@ def main() -> None:
 
     if args.cmd == "usage":
         if args.include_flow:
-            res = call_daemon("/usage", {})
-            if res is not None:
-                res["flow"] = call_daemon("/flow-usage", {})
+            def _combined_usage(b):
+                u = execute_usage(b)
+                u["flow"] = execute_flow_usage(b)
+                return u
+
+            res_d = call_daemon("/usage", {}) if (args.channel != "a" and args.port is None) else None
+            if res_d is not None:
+                res_d["flow"] = call_daemon("/flow-usage", {})
+                res_d.setdefault("channel", "B_cdp")
+                res = res_d
             else:
-                ws_url = get_cdp_ws_url(args.port)
-                with _get_sync_playwright()() as p:
-                    browser = p.chromium.connect_over_cdp(ws_url, timeout=5000)
-                    res = execute_usage(browser)
-                    res["flow"] = execute_flow_usage(browser)
+                res = _exec_browser(
+                    args.port,
+                    "/usage",
+                    {},
+                    _combined_usage,
+                    channel=args.channel,
+                    browser_profile=args.browser_profile,
+                )
         else:
-            res = _exec_cdp(args.port, "/usage", {}, execute_usage)
+            res = _exec_browser(
+                args.port,
+                "/usage",
+                {},
+                execute_usage,
+                channel=args.channel,
+                browser_profile=args.browser_profile,
+            )
         _print_result(res, False, as_json=args.as_json)
         return
 
     if args.cmd == "flow-usage":
-        res = _exec_cdp(args.port, "/flow-usage", {}, execute_flow_usage)
+        res = _exec_browser(
+            args.port,
+            "/flow-usage",
+            {},
+            execute_flow_usage,
+            channel=args.channel,
+            browser_profile=args.browser_profile,
+        )
         _print_result(res, False, as_json=args.as_json)
         return
 
@@ -4839,8 +5436,9 @@ def main() -> None:
             "include_thoughts": args.with_thoughts,
             "title": args.title,
             "fallback_model": args.fallback_model,
+            "bring_to_front": bool(args.foreground),
         }
-        res = _exec_cdp(
+        res = _exec_browser(
             args.port,
             "/playground",
             payload,
@@ -4861,7 +5459,10 @@ def main() -> None:
                 include_thoughts=args.with_thoughts,
                 title=args.title,
                 fallback_model=args.fallback_model,
+                bring_to_front=bool(args.foreground),
             ),
+            channel=args.channel,
+            browser_profile=args.browser_profile,
         )
         if args.role:
             execute_roster(
@@ -4889,7 +5490,7 @@ def main() -> None:
             "site": args.site,
             "tab_url_hint": args.tab_hint,
         }
-        res = _exec_cdp(
+        res = _exec_browser(
             args.port,
             "/attach",
             payload,
@@ -4899,6 +5500,8 @@ def main() -> None:
                 site=args.site,
                 tab_url_hint=args.tab_hint,
             ),
+            channel=args.channel,
+            browser_profile=args.browser_profile,
         )
         _print_result(res, False, as_json=args.as_json)
         return
@@ -4916,8 +5519,9 @@ def main() -> None:
             "extract": args.extract,
             "async_send": args.async_send,
             "timeout_sec": args.timeout,
+            "bring_to_front": bool(args.foreground),
         }
-        res = _exec_cdp(
+        res = _exec_browser(
             args.port,
             "/build",
             payload,
@@ -4932,7 +5536,10 @@ def main() -> None:
                 extract=args.extract,
                 async_send=args.async_send,
                 timeout_sec=args.timeout,
+                bring_to_front=bool(args.foreground),
             ),
+            channel=args.channel,
+            browser_profile=args.browser_profile,
         )
         _print_result(res, False, as_json=args.as_json)
         return
@@ -4955,8 +5562,9 @@ def main() -> None:
             "download_dir": args.download_dir,
             "async_send": args.async_send,
             "timeout_sec": args.timeout,
+            "bring_to_front": bool(args.foreground),
         }
-        res = _exec_cdp(
+        res = _exec_browser(
             args.port,
             "/flow",
             payload,
@@ -4973,7 +5581,10 @@ def main() -> None:
                 download_dir=args.download_dir,
                 async_send=args.async_send,
                 timeout_sec=args.timeout,
+                bring_to_front=bool(args.foreground),
             ),
+            channel=args.channel,
+            browser_profile=args.browser_profile,
         )
         if args.role:
             execute_roster(
@@ -4981,7 +5592,7 @@ def main() -> None:
                 roster_file=args.roster_file,
                 role=args.role,
                 site="flow",
-                model=args.model or "Nano Banana 2.1",
+                model=args.model or "Nano Banana 3",
                 url=str(res.get("project_url") or res.get("url") or ""),
                 status="running" if args.async_send else "done",
             )
