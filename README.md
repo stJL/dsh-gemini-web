@@ -15,6 +15,10 @@
 <!-- 截图提示：DSH 聊天室中调用 Gemini Web Agent 的完整界面截图（含指令、先问后用确认卡与代码落地结果） -->
 ![dsh-gemini-web 主界面预览](docs/images/hero_preview.png)
 
+> [!NOTE]
+> 🛠️ **近期维护与更新公告（2026-12-31）**：  
+> 近期因个人事务较忙，本项目已有段时间未进行更新与维护。**新年过后会陆续回来排查并修复相关 Bug**，给各位使用者带来的不便还望多多见谅！如有遇到问题，仍欢迎先在 [Issues](https://github.com/stJL/dsh-gemini-web/issues) 留言反馈。
+
 ---
 
 ## 🙏 致谢与开源声明 (Credits & Attribution)
@@ -330,7 +334,7 @@ python scripts/sync_upstream.py
 
 > [!NOTE]
 > 💡 **项目状态与测试声明**：  
-> 本插件目前处于**公开测试与快速演进阶段（Public Alpha / Beta）**。由于 Google 各大网页端（AI Studio、Gemini 官网、Google Flow / Lyria）会不定期进行界面调整、A/B 测试或风控策略变化，加上不同操作系统（Linux / macOS / Windows）、浏览器版本、网络环境与账号等级（免费 / PRO）各不相同，代码中仍可能存在尚未覆盖到的边界情况，欢迎随时提交实测反馈与建议！
+> 本插件目前处于**公开测试阶段（Public Alpha / Beta）**（近期暂未更新，**新年后会陆续回来修复 Bug**，敬请见谅）。由于 Google 各大网页端（AI Studio、Gemini 官网、Google Flow / Lyria）会不定期进行界面调整、A/B 测试或风控策略变化，加上不同操作系统（Linux / macOS / Windows）、浏览器版本、网络环境与账号等级（免费 / PRO）各不相同，代码中仍可能存在尚未覆盖到的边界情况，欢迎随时提交实测反馈与建议！
 
 > [!TIP]
 > 🌱 **写给开源社区的一封信（关于 Vibe Coding）**：  

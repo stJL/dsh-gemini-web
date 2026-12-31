@@ -15,6 +15,10 @@
 <!-- Screenshot hint: Full DSH chat interface showing the invocation of Gemini Web Agent (including the slash command, proposal card, and final delivered code/file results) -->
 ![dsh-gemini-web Main Preview](docs/images/hero_preview.png)
 
+> [!NOTE]
+> 🛠️ **Maintenance & Update Notice (2026-12-31)**:  
+> Due to recent personal commitments, this repository has not been updated for a while. **I will gradually resume fixing bugs and maintaining the project after the New Year.** Thank you very much for your patience and understanding! If you encounter any issues in the meantime, please feel free to leave a report in [Issues](https://github.com/stJL/dsh-gemini-web/issues).
+
 ---
 
 ## 🙏 Credits & Attribution
@@ -330,7 +334,7 @@ The sync script:
 
 > [!NOTE]
 > 💡 **Project Status & Testing Notice**:  
-> This plugin is currently in **Public Alpha / Beta** and actively evolving. Because Google's web endpoints (AI Studio, Gemini Web, Google Flow / Lyria) frequently update their front-end interfaces, A/B tests, and anti-abuse heuristics—and because operating systems (Linux / macOS / Windows), browser builds, network setups, and account tiers (Free vs. PRO) vary—unforeseen edge cases may still surface. Community feedback and Issues/PRs are warmly welcomed!
+> This plugin is currently in **Public Alpha / Beta** (updates have been temporarily paused recently, and **bug fixes will gradually resume after the New Year**—thank you for your understanding). Because Google's web endpoints (AI Studio, Gemini Web, Google Flow / Lyria) frequently update their front-end interfaces, A/B tests, and anti-abuse heuristics—and because operating systems (Linux / macOS / Windows), browser builds, network setups, and account tiers (Free vs. PRO) vary—unforeseen edge cases may still surface. Community feedback and Issues/PRs are warmly welcomed!
 
 > [!TIP]
 > 🌱 **A Note to the Open-Source Community (The Vibe Coding Journey)**:  
